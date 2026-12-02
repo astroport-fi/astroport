@@ -855,6 +855,11 @@ fn check_amp_gamma_change() {
     assert_eq!(dec_to_f64(amp_gamma.amp), 42f64);
     assert_eq!(dec_to_f64(amp_gamma.gamma), 0.0000945);
     assert_eq!(amp_gamma.future_time, last_change_time);
+
+    // stopping when nothing is changing does not touch anything
+    let before = helper.query_config().unwrap().pool_state;
+    helper.update_config(&owner, &action).unwrap();
+    assert_eq!(helper.query_config().unwrap().pool_state, before);
 }
 
 #[test]
@@ -1779,6 +1784,15 @@ fn swaps_after_ramp_and_repeg_profit_floor() {
 
     helper.app.next_block(100_000);
 
+    // A swap which is too small to update the price does not take the new baseline either
+    let dust = helper.assets[&test_coins[0]].with_balance(9u128);
+    let before_dust = helper.query_config().unwrap().pool_state.price_state;
+    helper.swap(&user, &dust, Some(f64_to_dec(0.5))).unwrap();
+    assert_eq!(
+        helper.query_config().unwrap().pool_state.price_state,
+        before_dust
+    );
+
     // The ramp took more than a tiny swap earns, still the swap passes
     helper
         .swap(&user, &small_offer, Some(f64_to_dec(0.5)))
@@ -1912,4 +1926,83 @@ fn withdraw_after_ramp_keeps_profits_in_sync() {
     helper
         .swap(&user, &small_offer, Some(f64_to_dec(0.5)))
         .unwrap();
+}
+
+#[test]
+fn provide_after_ramp_takes_new_baseline() {
+    let owner = Addr::unchecked("owner");
+
+    let test_coins = vec![TestCoin::native("uluna"), TestCoin::cw20("USDC")];
+
+    let params = ConcentratedPoolParams {
+        amp: f64_to_dec(10f64),
+        gamma: f64_to_dec(0.00018125),
+        mid_fee: f64_to_dec(0.0026),
+        out_fee: f64_to_dec(0.0045),
+        fee_gamma: f64_to_dec(0.00023),
+        repeg_profit_threshold: f64_to_dec(0.000002),
+        min_price_scale_delta: f64_to_dec(0.000146),
+        price_scale: Decimal::one(),
+        ma_half_time: 600,
+        track_asset_balances: None,
+    };
+    let mut helper = Helper::new(&owner, test_coins.clone(), params).unwrap();
+
+    let assets = vec![
+        helper.assets[&test_coins[0]].with_balance(1_000_000_000000u128),
+        helper.assets[&test_coins[1]].with_balance(1_000_000_000000u128),
+    ];
+    helper.provide_liquidity(&owner, &assets).unwrap();
+
+    let user = Addr::unchecked("user");
+    let offer_asset = helper.assets[&test_coins[0]].with_balance(400_000_000000u128);
+    helper.give_me_money(&[offer_asset.clone()], &user);
+    helper
+        .swap(&user, &offer_asset, Some(f64_to_dec(0.5)))
+        .unwrap();
+
+    helper.app.next_block(86400);
+
+    let future_time = helper.app.block_info().time.seconds() + 100_000;
+    let action = ConcentratedPoolUpdateParams::Promote(PromoteParams {
+        next_amp: f64_to_dec(10f64),
+        next_gamma: f64_to_dec(0.000145),
+        future_time,
+    });
+    helper.update_config(&owner, &action).unwrap();
+
+    // Nobody touches the pool until the ramp is over
+    helper.app.next_block(150_000);
+    let before = helper.query_config().unwrap().pool_state.price_state;
+
+    let config = helper.query_config().unwrap();
+    assert!(config.pool_state.future_time > before.last_price_update);
+
+    // An imbalanced provide is the first action after the ramp: it passes although the ramp
+    // took a part of the profit, and closes the window
+    let imbalanced = vec![
+        helper.assets[&test_coins[0]].with_balance(100_000000u128),
+        helper.assets[&test_coins[1]].with_balance(1_000_000000u128),
+    ];
+    helper.give_me_money(&imbalanced, &user);
+    helper.provide_liquidity(&user, &imbalanced).unwrap();
+    let after = helper.query_config().unwrap().pool_state.price_state;
+    assert!(after.xcp_profit_real < before.xcp_profit_real);
+    assert!(after.last_price_update >= config.pool_state.future_time);
+}
+
+#[test]
+fn mainnet_configs_load() {
+    // Raw `config` of live Terra pools, one per deployed contract version
+    for line in include_str!("mainnet_configs.txt").lines() {
+        let (version, rest) = line.split_once('|').unwrap();
+        let (_, raw) = rest.split_once('|').unwrap();
+        let config: astroport_pair_concentrated::state::Config =
+            cosmwasm_std::from_json(raw.as_bytes()).unwrap_or_else(|e| panic!("{version}: {e}"));
+        assert_eq!(
+            config.pool_params.repeg_profit_floor,
+            f64_to_dec::<Decimal>(0.5),
+            "{version}"
+        );
+    }
 }

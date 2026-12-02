@@ -291,9 +291,13 @@ impl PoolState {
     }
 
     /// Stops amp and gamma promotion. Saves current values in self.future.
+    /// Does nothing if the promotion is already over: moving future_time forward would
+    /// make the pool look as if it had just finished a ramp.
     pub fn stop_promotion(&mut self, env: &Env) {
-        self.future = self.get_amp_gamma(env);
-        self.future_time = env.block.time.seconds();
+        if env.block.time.seconds() < self.future_time {
+            self.future = self.get_amp_gamma(env);
+            self.future_time = env.block.time.seconds();
+        }
     }
 
     /// Calculates current amp and gamma.

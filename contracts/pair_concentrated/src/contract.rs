@@ -506,9 +506,6 @@ pub fn provide_liquidity(
         let mut old_xp = pools.iter().map(|a| a.amount).collect_vec();
         old_xp[1] *= config.pool_state.price_state.price_scale;
         let old_d = calc_d(&old_xp, &amp_gamma)?;
-        config
-            .pool_state
-            .sync_profit_after_ramp(&env, total_share, &old_xp)?;
         let share = (total_share * new_d / old_d).saturating_sub(total_share);
 
         let mut ideposits = deposits;
@@ -532,6 +529,13 @@ pub fn provide_liquidity(
 
     // If deposit doesn't diverge too much from the balanced share, we don't update the price
     if assets_diff[0] >= MIN_TRADE_SIZE && assets_diff[1] >= MIN_TRADE_SIZE {
+        // The baseline is taken only when the price update follows, which closes the window
+        let mut old_xp = pools.iter().map(|a| a.amount).collect_vec();
+        old_xp[1] *= config.pool_state.price_state.price_scale;
+        config
+            .pool_state
+            .sync_profit_after_ramp(&env, total_share, &old_xp)?;
+
         slippage = assert_slippage_tolerance(
             &deposits,
             share,
@@ -752,13 +756,8 @@ fn swap(
     let mut xs = pools.iter().map(|asset| asset.amount).collect_vec();
     let old_real_price = calc_last_prices(&xs, &config, &env)?;
 
-    let total_share = query_supply(&deps.querier, &config.pair_info.liquidity_token)?
-        .to_decimal256(LP_TOKEN_PRECISION)?;
-    config.pool_state.sync_profit_after_ramp(
-        &env,
-        total_share,
-        &[xs[0], xs[1] * config.pool_state.price_state.price_scale],
-    )?;
+    // Internal representation of the pool volumes before the swap
+    let xs_before = [xs[0], xs[1] * config.pool_state.price_state.price_scale];
 
     // Get fee info from the factory
     let fee_info = query_fee_info(
@@ -792,12 +791,20 @@ fn swap(
         spread_amount,
     )?;
 
+    let total_share = query_supply(&deps.querier, &config.pair_info.liquidity_token)?
+        .to_decimal256(LP_TOKEN_PRECISION)?;
+
     // Skip very small trade sizes which could significantly mess up the price due to rounding errors,
     // especially if token precisions are 18.
     if (swap_result.dy + swap_result.maker_fee) >= MIN_TRADE_SIZE
         && offer_asset_dec.amount >= MIN_TRADE_SIZE
     {
         let last_price = swap_result.calc_last_prices(offer_asset_dec.amount, offer_ind);
+
+        // The baseline is taken only when the price update follows, which closes the window
+        config
+            .pool_state
+            .sync_profit_after_ramp(&env, total_share, &xs_before)?;
 
         // update_price() works only with internal representation
         xs[1] *= config.pool_state.price_state.price_scale;

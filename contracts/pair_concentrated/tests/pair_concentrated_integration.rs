@@ -1694,3 +1694,120 @@ fn test_provide_liquidity_without_funds() {
         "Generic error: Native token balance mismatch between the argument (100000000000uluna) and the transferred (0uluna)"
     )
 }
+
+#[test]
+fn swaps_after_ramp_and_repeg_profit_floor() {
+    let owner = Addr::unchecked("owner");
+
+    let test_coins = vec![TestCoin::native("uluna"), TestCoin::cw20("USDC")];
+
+    let params = ConcentratedPoolParams {
+        amp: f64_to_dec(10f64),
+        gamma: f64_to_dec(0.00018125),
+        mid_fee: f64_to_dec(0.0026),
+        out_fee: f64_to_dec(0.0045),
+        fee_gamma: f64_to_dec(0.00023),
+        repeg_profit_threshold: f64_to_dec(0.000002),
+        min_price_scale_delta: f64_to_dec(0.000146),
+        price_scale: Decimal::one(),
+        ma_half_time: 600,
+        track_asset_balances: None,
+    };
+    let mut helper = Helper::new(&owner, test_coins.clone(), params).unwrap();
+
+    // The parameter starts with the original one half
+    let config = helper.query_config().unwrap();
+    assert_eq!(
+        config.pool_params.repeg_profit_floor,
+        f64_to_dec::<Decimal>(0.5)
+    );
+
+    let assets = vec![
+        helper.assets[&test_coins[0]].with_balance(1_000_000_000000u128),
+        helper.assets[&test_coins[1]].with_balance(1_000_000_000000u128),
+    ];
+    helper.provide_liquidity(&owner, &assets).unwrap();
+
+    // Push the pool far off its price scale so that gamma matters
+    let user = Addr::unchecked("user");
+    let offer_asset = helper.assets[&test_coins[0]].with_balance(400_000_000000u128);
+    helper.give_me_money(&[offer_asset.clone()], &user);
+    helper
+        .swap(&user, &offer_asset, Some(f64_to_dec(0.5)))
+        .unwrap();
+
+    helper.app.next_block(86400);
+
+    // Ramp gamma down
+    let future_time = helper.app.block_info().time.seconds() + 100_000;
+    let action = ConcentratedPoolUpdateParams::Promote(PromoteParams {
+        next_amp: f64_to_dec(10f64),
+        next_gamma: f64_to_dec(0.000145),
+        future_time,
+    });
+    helper.update_config(&owner, &action).unwrap();
+
+    // The pool is touched in the middle of the ramp and then left alone until the ramp is over
+    helper.app.next_block(50_000);
+    let small_offer = helper.assets[&test_coins[0]].with_balance(1_000000u128);
+    helper.give_me_money(
+        &[helper.assets[&test_coins[0]].with_balance(100_000000u128)],
+        &user,
+    );
+    helper
+        .swap(&user, &small_offer, Some(f64_to_dec(0.5)))
+        .unwrap();
+    let mid_ramp_profit_real = helper
+        .query_config()
+        .unwrap()
+        .pool_state
+        .price_state
+        .xcp_profit_real;
+
+    helper.app.next_block(100_000);
+
+    // The ramp took more than a tiny swap earns, still the swap passes
+    helper
+        .swap(&user, &small_offer, Some(f64_to_dec(0.5)))
+        .unwrap();
+    let config = helper.query_config().unwrap();
+    assert!(config.pool_state.price_state.xcp_profit_real < mid_ramp_profit_real);
+    assert!(config.pool_state.price_state.last_price_update >= future_time);
+
+    // and so do the next ones
+    helper.app.next_block(6);
+    helper
+        .swap(&user, &small_offer, Some(f64_to_dec(0.5)))
+        .unwrap();
+
+    // Only the owner can change the floor
+    let action = ConcentratedPoolUpdateParams::Update(UpdatePoolParams {
+        mid_fee: None,
+        out_fee: None,
+        fee_gamma: None,
+        repeg_profit_threshold: None,
+        min_price_scale_delta: None,
+        ma_half_time: None,
+        repeg_profit_floor: Some(f64_to_dec(0.25)),
+    });
+    let err = helper.update_config(&user, &action).unwrap_err();
+    assert_eq!(ContractError::Unauthorized {}, err.downcast().unwrap());
+    helper.update_config(&owner, &action).unwrap();
+    let config = helper.query_config().unwrap();
+    assert_eq!(
+        config.pool_params.repeg_profit_floor,
+        f64_to_dec::<Decimal>(0.25)
+    );
+
+    // The pool keeps working and never spends LP profit below the floor
+    for _ in 0..20 {
+        helper.app.next_block(600);
+        helper
+            .swap(&user, &small_offer, Some(f64_to_dec(0.5)))
+            .unwrap();
+        let price_state = helper.query_config().unwrap().pool_state.price_state;
+        let floor = Decimal256::one()
+            + (price_state.xcp_profit - Decimal256::one()) * f64_to_dec::<Decimal256>(0.25);
+        assert!(price_state.xcp_profit_real > floor);
+    }
+}

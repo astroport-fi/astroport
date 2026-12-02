@@ -320,6 +320,44 @@ impl PoolState {
         }
     }
 
+    /// Takes a new profit baseline once amp and gamma ramp is over.
+    ///
+    /// Stored xcp_profit_real was taken with the parameters of the moment the pool was touched
+    /// last time. If they were still ramping then, the value can't be compared with one computed
+    /// with the final parameters: the difference is caused by the ramp and not by the action.
+    /// The function recomputes it from the balances the pool holds before the action so that
+    /// [`Self::update_price`] compares like with like. xcp_profit follows as it does during a ramp.
+    /// It is a no-op in any other case.
+    ///
+    /// * **total_lp** total LP tokens minted before the action
+    /// * **xs** - internal representation of pool volumes before the action
+    pub fn sync_profit_after_ramp(
+        &mut self,
+        env: &Env,
+        total_lp: Decimal256,
+        xs: &[Decimal256],
+    ) -> StdResult<()> {
+        let block_time = env.block.time.seconds();
+        if self.price_state.last_price_update >= self.future_time
+            || block_time < self.future_time
+            || self.price_state.xcp_profit_real.is_zero()
+            || total_lp.is_zero()
+        {
+            return Ok(());
+        }
+
+        let amp_gamma = self.get_amp_gamma(env);
+        let price_state = &mut self.price_state;
+        let xcp = get_xcp(calc_d(xs, &amp_gamma)?, price_state.price_scale);
+        let xcp_profit_real = xcp / total_lp;
+
+        price_state.xcp_profit =
+            price_state.xcp_profit * xcp_profit_real / price_state.xcp_profit_real;
+        price_state.xcp_profit_real = xcp_profit_real;
+
+        Ok(())
+    }
+
     /// The function is responsible for repegging mechanism.
     /// It updates internal oracle price and adjusts price scale.
     ///
@@ -337,9 +375,6 @@ impl PoolState {
         let amp_gamma = self.get_amp_gamma(env);
         let block_time = env.block.time.seconds();
         let price_state = &mut self.price_state;
-        // Amp or gamma were still ramping when the pool was touched last time, hence the stored
-        // xcp_profit_real was taken with different parameters and can't be compared with the new one.
-        let touched_after_ramp = price_state.last_price_update >= self.future_time;
 
         if price_state.last_price_update < block_time {
             let arg = Decimal256::from_ratio(
@@ -360,10 +395,7 @@ impl PoolState {
             let xcp_profit_real = xcp / total_lp;
 
             // If xcp dropped and no ramping happens then this swap makes loss
-            if xcp_profit_real < price_state.xcp_profit_real
-                && block_time >= self.future_time
-                && touched_after_ramp
-            {
+            if xcp_profit_real < price_state.xcp_profit_real && block_time >= self.future_time {
                 return Err(StdError::generic_err(
                     "XCP profit real value dropped. This action makes loss",
                 ));
@@ -384,7 +416,9 @@ impl PoolState {
         let profit_floor = xcp_profit.saturating_sub(Decimal256::one())
             * Decimal256::from(pool_params.repeg_profit_floor);
 
-        if norm >= scale_delta
+        // norm is zero when oracle price equals price scale i.e. there is nowhere to move
+        if !norm.is_zero()
+            && norm >= scale_delta
             && price_state
                 .xcp_profit_real
                 .saturating_sub(Decimal256::one())
@@ -1143,8 +1177,8 @@ mod test {
         assert_close(price_state.xcp_profit, 1.01);
         // The step was paid from the profit and the floor is intact
         assert!(price_state.xcp_profit_real < xcp_profit_real);
+        // 1% step costs ~0.0037% of the pool value, well above the floor of 1.0025
         assert!(price_state.xcp_profit_real > f64_to_dec256(1.0049));
-        assert!(price_state.xcp_profit_real > f64_to_dec256(1.0025));
     }
 
     #[test]
@@ -1178,36 +1212,112 @@ mod test {
     }
 
     #[test]
-    fn first_action_after_ramp_skips_profit_drop_check() {
+    fn profit_is_rebased_after_ramp() {
         let mut env = mock_env();
-        // No repeg budget, so that the only thing which may change the real profit is the sync
+        // No repeg budget, so that nothing but the ramp changes the real profit
         let (mut pool_state, pool_params, xs, total_lp, price) = off_centre_pool("1.02", "1.005");
+        let final_profit_real = pool_state.price_state.xcp_profit_real;
 
-        // The pool was touched last time while amp and gamma were ramping.
-        // The stored real profit is higher than the one the final parameters give.
+        // Gamma is ramped down 0.00018125 -> 0.000145 and the pool was touched last time mid-ramp
+        pool_state.initial = AmpGamma {
+            amp: f64_to_dec(10f64),
+            gamma: f64_to_dec(0.00018125),
+        };
+        pool_state.initial_time = 0;
         pool_state.future_time = 1000;
-        pool_state.initial = pool_state.future;
         pool_state.price_state.last_price_update = 500;
-        let actual_profit_real = pool_state.price_state.xcp_profit_real;
-        pool_state.price_state.xcp_profit_real = actual_profit_real + f64_to_dec256(0.0001);
+        env.block.time = Timestamp::from_seconds(500);
+        let mid_ramp = pool_state.get_amp_gamma(&env);
+        let mid_ramp_profit_real =
+            get_xcp(calc_d(&xs, &mid_ramp).unwrap(), f64_to_dec256(2f64)) / total_lp;
+        // The ramp itself takes a part of the profit
+        assert!(mid_ramp_profit_real > final_profit_real);
+        pool_state.price_state.xcp_profit_real = mid_ramp_profit_real;
 
-        // First action after the ramp end only syncs the profit
+        // Without a new baseline the first action after the ramp is blamed for the ramp's cost
         env.block.time = Timestamp::from_seconds(2000);
-        pool_state
+        let err = pool_state
+            .clone()
             .update_price(&pool_params, &env, total_lp, &xs, price)
-            .unwrap();
-        assert_eq!(pool_state.price_state.xcp_profit_real, actual_profit_real);
-        assert_eq!(pool_state.price_state.last_price_update, 2000);
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Generic error: XCP profit real value dropped. This action makes loss"
+        );
 
-        // Any further action which makes loss is rejected as before
-        env.block.time = Timestamp::from_seconds(2001);
+        // The baseline is taken from the balances the pool holds before the action
+        pool_state
+            .sync_profit_after_ramp(&env, total_lp, &xs)
+            .unwrap();
+        assert_eq!(pool_state.price_state.xcp_profit_real, final_profit_real);
+        assert!(pool_state.price_state.xcp_profit < f64_to_dec256(1.02));
+        assert_eq!(pool_state.price_state.last_price_update, 500);
+
+        // An action which makes loss on its own is still rejected, even being the first one
         let less_xs = vec![xs[0] * f64_to_dec256(0.999), xs[1] * f64_to_dec256(0.999)];
         let err = pool_state
+            .clone()
             .update_price(&pool_params, &env, total_lp, &less_xs, price)
             .unwrap_err();
         assert_eq!(
             err.to_string(),
             "Generic error: XCP profit real value dropped. This action makes loss"
         );
+
+        // An action which makes no loss passes
+        pool_state
+            .update_price(&pool_params, &env, total_lp, &xs, price)
+            .unwrap();
+        assert_eq!(pool_state.price_state.last_price_update, 2000);
+
+        // Once the pool was touched after the ramp the baseline is never taken again
+        env.block.time = Timestamp::from_seconds(2001);
+        let synced = pool_state.clone();
+        pool_state
+            .sync_profit_after_ramp(&env, total_lp, &less_xs)
+            .unwrap();
+        assert_eq!(pool_state, synced);
+    }
+
+    #[test]
+    fn profit_baseline_is_kept_without_ramp() {
+        let mut env = mock_env();
+        env.block.time = Timestamp::from_seconds(600);
+
+        // A pool which was never ramped: future_time and last_price_update are equal
+        let (mut pool_state, _, xs, total_lp, _) = off_centre_pool("1.02", "1.005");
+        let initial = pool_state.clone();
+        let less_xs = vec![xs[0] * f64_to_dec256(0.999), xs[1] * f64_to_dec256(0.999)];
+        pool_state
+            .sync_profit_after_ramp(&env, total_lp, &less_xs)
+            .unwrap();
+        assert_eq!(pool_state, initial);
+
+        // A ramp which is still running
+        pool_state.future_time = 1000;
+        let initial = pool_state.clone();
+        pool_state
+            .sync_profit_after_ramp(&env, total_lp, &less_xs)
+            .unwrap();
+        assert_eq!(pool_state, initial);
+    }
+
+    #[test]
+    fn no_repeg_when_oracle_equals_price_scale() {
+        let mut env = mock_env();
+        env.block.time = Timestamp::from_seconds(600);
+
+        // There is repeg budget, zero thresholds and oracle price equal to price scale
+        let (mut pool_state, mut pool_params, xs, total_lp, _) = off_centre_pool("1.01", "1.008");
+        pool_params.min_price_scale_delta = Decimal::zero();
+        pool_params.repeg_profit_threshold = Decimal::zero();
+        let price = f64_to_dec256(2f64);
+        pool_state.price_state.oracle_price = price;
+        pool_state.price_state.last_price = price;
+
+        pool_state
+            .update_price(&pool_params, &env, total_lp, &xs, price)
+            .unwrap();
+        assert_eq!(pool_state.price_state.price_scale, price);
     }
 }

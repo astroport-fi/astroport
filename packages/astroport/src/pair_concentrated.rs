@@ -136,6 +136,11 @@ pub enum QueryMsg {
     /// Query LP token virtual price
     #[returns(Decimal256)]
     LpPrice {},
+    /// Returns the share of the pool's accumulated profit which repegging must leave to LPs.
+    /// It is a separate query because the response of [`QueryMsg::Config`] is parsed strictly
+    /// by its consumers and can't get new fields.
+    #[returns(Decimal)]
+    RepegProfitFloor {},
     /// Returns the balance of the specified asset that was in the pool just preceding the moment
     /// of the specified block height creation.
     #[returns(Option<Uint128>)]

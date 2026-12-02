@@ -1805,7 +1805,19 @@ fn swaps_after_ramp_and_repeg_profit_floor() {
     });
     let err = helper.update_config(&user, &action).unwrap_err();
     assert_eq!(ContractError::Unauthorized {}, err.downcast().unwrap());
+    let floor: Decimal = helper
+        .app
+        .wrap()
+        .query_wasm_smart(&helper.pair_addr, &QueryMsg::RepegProfitFloor {})
+        .unwrap();
+    assert_eq!(floor, f64_to_dec::<Decimal>(0.5));
     helper.update_config(&owner, &action).unwrap();
+    let floor: Decimal = helper
+        .app
+        .wrap()
+        .query_wasm_smart(&helper.pair_addr, &QueryMsg::RepegProfitFloor {})
+        .unwrap();
+    assert_eq!(floor, f64_to_dec::<Decimal>(0.25));
     let config = helper.query_config().unwrap();
     assert_eq!(
         config.pool_params.repeg_profit_floor,

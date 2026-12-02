@@ -43,6 +43,9 @@ use crate::utils::{
 ///
 /// * **QueryMsg::Config {}** Returns the configuration for the pair contract using a [`ConfigResponse`] object.
 ///
+/// * **QueryMsg::RepegProfitFloor {}** Returns the share of accumulated profit which repegging
+/// must leave to LPs.
+///
 /// * **QueryMsg::AssetBalanceAt { asset_info, block_height }** Returns the balance of the specified
 /// asset that was in the pool just preceding the moment of the specified block height creation.
 #[cfg_attr(not(feature = "library"), entry_point)]
@@ -68,6 +71,9 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
         QueryMsg::Config {} => to_json_binary(&query_config(deps, env)?),
         QueryMsg::LpPrice {} => to_json_binary(&query_lp_price(deps, env)?),
         QueryMsg::ComputeD {} => to_json_binary(&query_compute_d(deps, env)?),
+        QueryMsg::RepegProfitFloor {} => {
+            to_json_binary(&CONFIG.load(deps.storage)?.pool_params.repeg_profit_floor)
+        }
         QueryMsg::AssetBalanceAt {
             asset_info,
             block_height,

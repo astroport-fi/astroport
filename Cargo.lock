@@ -41,7 +41,7 @@ dependencies = [
 
 [[package]]
 name = "astroport"
-version = "2.10.0"
+version = "2.11.0"
 dependencies = [
  "cosmwasm-schema",
  "cosmwasm-std",
@@ -371,7 +371,7 @@ dependencies = [
 
 [[package]]
 name = "astroport-pair-concentrated"
-version = "1.2.16"
+version = "1.2.17"
 dependencies = [
  "anyhow",
  "astroport",

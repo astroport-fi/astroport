@@ -97,6 +97,7 @@ pub fn instantiate(
         repeg_profit_threshold: Some(params.repeg_profit_threshold),
         min_price_scale_delta: Some(params.min_price_scale_delta),
         ma_half_time: Some(params.ma_half_time),
+        repeg_profit_floor: None,
     })?;
 
     let pool_state = PoolState {
@@ -528,6 +529,13 @@ pub fn provide_liquidity(
 
     // If deposit doesn't diverge too much from the balanced share, we don't update the price
     if assets_diff[0] >= MIN_TRADE_SIZE && assets_diff[1] >= MIN_TRADE_SIZE {
+        // The baseline is taken only when the price update follows, which closes the window
+        let mut old_xp = pools.iter().map(|a| a.amount).collect_vec();
+        old_xp[1] *= config.pool_state.price_state.price_scale;
+        config
+            .pool_state
+            .sync_profit_after_ramp(&env, total_share, &old_xp)?;
+
         slippage = assert_slippage_tolerance(
             &deposits,
             share,
@@ -640,9 +648,17 @@ fn withdraw_liquidity(
     xs[1] *= config.pool_state.price_state.price_scale;
     let amp_gamma = config.pool_state.get_amp_gamma(&env);
     let d = calc_d(&xs, &amp_gamma)?;
-    config.pool_state.price_state.xcp_profit_real =
-        get_xcp(d, config.pool_state.price_state.price_scale)
-            / (total_share - burn_amount).to_decimal256(LP_TOKEN_PRECISION)?;
+    let price_state = &mut config.pool_state.price_state;
+    let xcp_profit_real = get_xcp(d, price_state.price_scale)
+        / (total_share - burn_amount).to_decimal256(LP_TOKEN_PRECISION)?;
+    // xcp_profit follows xcp_profit_real as it does in update_price. Otherwise a withdrawal made
+    // while amp or gamma are ramping, or before the first swap after a ramp, would leave
+    // xcp_profit in the old parameters and the repeg profit floor would be off by the ramp effect.
+    if !price_state.xcp_profit_real.is_zero() {
+        price_state.xcp_profit =
+            price_state.xcp_profit * xcp_profit_real / price_state.xcp_profit_real;
+    }
+    price_state.xcp_profit_real = xcp_profit_real;
 
     let refund_assets = refund_assets
         .into_iter()
@@ -740,6 +756,9 @@ fn swap(
     let mut xs = pools.iter().map(|asset| asset.amount).collect_vec();
     let old_real_price = calc_last_prices(&xs, &config, &env)?;
 
+    // Internal representation of the pool volumes before the swap
+    let xs_before = [xs[0], xs[1] * config.pool_state.price_state.price_scale];
+
     // Get fee info from the factory
     let fee_info = query_fee_info(
         &deps.querier,
@@ -781,6 +800,11 @@ fn swap(
         && offer_asset_dec.amount >= MIN_TRADE_SIZE
     {
         let last_price = swap_result.calc_last_prices(offer_asset_dec.amount, offer_ind);
+
+        // The baseline is taken only when the price update follows, which closes the window
+        config
+            .pool_state
+            .sync_profit_after_ramp(&env, total_share, &xs_before)?;
 
         // update_price() works only with internal representation
         xs[1] *= config.pool_state.price_state.price_scale;
@@ -904,8 +928,8 @@ pub fn migrate(deps: DepsMut, _env: Env, _msg: MigrateMsg) -> Result<Response, C
 
     match contract_version.contract.as_ref() {
         "astroport-pair-concentrated" => match contract_version.version.as_ref() {
-            "1.2.6" | "1.2.7" | "1.2.10" | "1.2.11" | "1.2.12" | "1.2.13" | "1.2.14" | "1.2.15" => {
-            }
+            "1.2.6" | "1.2.7" | "1.2.10" | "1.2.11" | "1.2.12" | "1.2.13" | "1.2.14" | "1.2.15"
+            | "1.2.16" => {}
             _ => return Err(ContractError::MigrationError {}),
         },
         _ => return Err(ContractError::MigrationError {}),

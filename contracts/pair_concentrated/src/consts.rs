@@ -40,6 +40,11 @@ pub const REPEG_PROFIT_THRESHOLD_MIN: Decimal = Decimal::zero();
 /// 0.01
 pub const REPEG_PROFIT_THRESHOLD_MAX: Decimal = Decimal::raw(10000000000000000);
 
+pub const REPEG_PROFIT_FLOOR_MIN: Decimal = Decimal::zero();
+pub const REPEG_PROFIT_FLOOR_MAX: Decimal = Decimal::one();
+/// 0.5. The pool may spend at most half of its accumulated profit on repegging.
+pub const DEFAULT_REPEG_PROFIT_FLOOR: Decimal = Decimal::raw(500000000000000000);
+
 pub const PRICE_SCALE_DELTA_MIN: Decimal = Decimal::zero();
 pub const PRICE_SCALE_DELTA_MAX: Decimal = Decimal::one();
 

@@ -46,6 +46,9 @@ pub struct UpdatePoolParams {
     pub repeg_profit_threshold: Option<Decimal>,
     pub min_price_scale_delta: Option<Decimal>,
     pub ma_half_time: Option<u64>,
+    /// Share of the pool's accumulated profit which repegging must leave to LPs.
+    /// 0.5 (the default) reproduces the original behavior.
+    pub repeg_profit_floor: Option<Decimal>,
 }
 
 /// Amp and gamma should be changed gradually. This structure holds all necessary parameters.
@@ -133,6 +136,11 @@ pub enum QueryMsg {
     /// Query LP token virtual price
     #[returns(Decimal256)]
     LpPrice {},
+    /// Returns the share of the pool's accumulated profit which repegging must leave to LPs.
+    /// It is a separate query because the response of [`QueryMsg::Config`] is parsed strictly
+    /// by its consumers and can't get new fields.
+    #[returns(Decimal)]
+    RepegProfitFloor {},
     /// Returns the balance of the specified asset that was in the pool just preceding the moment
     /// of the specified block height creation.
     #[returns(Option<Uint128>)]

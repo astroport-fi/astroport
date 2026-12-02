@@ -97,6 +97,7 @@ pub fn instantiate(
         repeg_profit_threshold: Some(params.repeg_profit_threshold),
         min_price_scale_delta: Some(params.min_price_scale_delta),
         ma_half_time: Some(params.ma_half_time),
+        repeg_profit_floor: None,
     })?;
 
     let pool_state = PoolState {
@@ -904,8 +905,8 @@ pub fn migrate(deps: DepsMut, _env: Env, _msg: MigrateMsg) -> Result<Response, C
 
     match contract_version.contract.as_ref() {
         "astroport-pair-concentrated" => match contract_version.version.as_ref() {
-            "1.2.6" | "1.2.7" | "1.2.10" | "1.2.11" | "1.2.12" | "1.2.13" | "1.2.14" | "1.2.15" => {
-            }
+            "1.2.6" | "1.2.7" | "1.2.10" | "1.2.11" | "1.2.12" | "1.2.13" | "1.2.14" | "1.2.15"
+            | "1.2.16" => {}
             _ => return Err(ContractError::MigrationError {}),
         },
         _ => return Err(ContractError::MigrationError {}),

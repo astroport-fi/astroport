@@ -46,6 +46,9 @@ pub struct UpdatePoolParams {
     pub repeg_profit_threshold: Option<Decimal>,
     pub min_price_scale_delta: Option<Decimal>,
     pub ma_half_time: Option<u64>,
+    /// Share of the pool's accumulated profit which repegging must leave to LPs.
+    /// 0.5 (the default) reproduces the original behavior.
+    pub repeg_profit_floor: Option<Decimal>,
 }
 
 /// Amp and gamma should be changed gradually. This structure holds all necessary parameters.

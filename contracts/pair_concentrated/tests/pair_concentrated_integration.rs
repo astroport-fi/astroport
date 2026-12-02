@@ -787,6 +787,7 @@ fn check_amp_gamma_change() {
         repeg_profit_threshold: None,
         min_price_scale_delta: None,
         ma_half_time: None,
+        repeg_profit_floor: None,
     });
 
     let err = helper.update_config(&random_user, &action).unwrap_err();

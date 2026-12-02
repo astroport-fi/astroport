@@ -2006,3 +2006,33 @@ fn mainnet_configs_load() {
         );
     }
 }
+
+#[test]
+fn update_messages_without_new_field_are_accepted() {
+    // What a DAO or a script built against the previous schema sends
+    let msg: ConcentratedPoolUpdateParams =
+        cosmwasm_std::from_json(br#"{"update":{"mid_fee":"0.0026","out_fee":"0.0045"}}"#).unwrap();
+    assert_eq!(
+        msg,
+        ConcentratedPoolUpdateParams::Update(UpdatePoolParams {
+            mid_fee: Some(f64_to_dec(0.0026)),
+            out_fee: Some(f64_to_dec(0.0045)),
+            fee_gamma: None,
+            repeg_profit_threshold: None,
+            min_price_scale_delta: None,
+            ma_half_time: None,
+            repeg_profit_floor: None,
+        })
+    );
+
+    let msg: ConcentratedPoolUpdateParams =
+        cosmwasm_std::from_json(br#"{"update":{"repeg_profit_floor":"0.25"}}"#).unwrap();
+    assert!(matches!(
+        msg,
+        ConcentratedPoolUpdateParams::Update(UpdatePoolParams {
+            repeg_profit_floor: Some(_),
+            mid_fee: None,
+            ..
+        })
+    ));
+}

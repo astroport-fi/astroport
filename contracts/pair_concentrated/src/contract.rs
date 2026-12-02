@@ -644,9 +644,17 @@ fn withdraw_liquidity(
     xs[1] *= config.pool_state.price_state.price_scale;
     let amp_gamma = config.pool_state.get_amp_gamma(&env);
     let d = calc_d(&xs, &amp_gamma)?;
-    config.pool_state.price_state.xcp_profit_real =
-        get_xcp(d, config.pool_state.price_state.price_scale)
-            / (total_share - burn_amount).to_decimal256(LP_TOKEN_PRECISION)?;
+    let price_state = &mut config.pool_state.price_state;
+    let xcp_profit_real = get_xcp(d, price_state.price_scale)
+        / (total_share - burn_amount).to_decimal256(LP_TOKEN_PRECISION)?;
+    // xcp_profit follows xcp_profit_real as it does in update_price. Otherwise a withdrawal made
+    // while amp or gamma are ramping, or before the first swap after a ramp, would leave
+    // xcp_profit in the old parameters and the repeg profit floor would be off by the ramp effect.
+    if !price_state.xcp_profit_real.is_zero() {
+        price_state.xcp_profit =
+            price_state.xcp_profit * xcp_profit_real / price_state.xcp_profit_real;
+    }
+    price_state.xcp_profit_real = xcp_profit_real;
 
     let refund_assets = refund_assets
         .into_iter()

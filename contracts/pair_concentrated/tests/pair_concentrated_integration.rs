@@ -1730,11 +1730,24 @@ fn swaps_after_ramp_and_repeg_profit_floor() {
 
     // Push the pool far off its price scale so that gamma matters
     let user = Addr::unchecked("user");
-    let offer_asset = helper.assets[&test_coins[0]].with_balance(400_000_000000u128);
+    let offer_asset = helper.assets[&test_coins[0]].with_balance(150_000_000000u128);
     helper.give_me_money(&[offer_asset.clone()], &user);
     helper
         .swap(&user, &offer_asset, Some(f64_to_dec(0.5)))
         .unwrap();
+
+    // Trade back and forth around the new price so that the pool earns fees
+    let there = helper.assets[&test_coins[0]].with_balance(20_000_000000u128);
+    let back = helper.assets[&test_coins[1]].with_balance(20_000_000000u128);
+    helper.give_me_money(
+        &[helper.assets[&test_coins[0]].with_balance(200_000_000000u128)],
+        &user,
+    );
+    for _ in 0..10 {
+        helper.app.next_block(600);
+        helper.swap(&user, &there, Some(f64_to_dec(0.5))).unwrap();
+        helper.swap(&user, &back, Some(f64_to_dec(0.5))).unwrap();
+    }
 
     helper.app.next_block(86400);
 
@@ -1799,7 +1812,8 @@ fn swaps_after_ramp_and_repeg_profit_floor() {
         f64_to_dec::<Decimal>(0.25)
     );
 
-    // The pool keeps working and never spends LP profit below the floor
+    // The pool keeps working, repegs with the new budget and never spends LP profit below the floor
+    let price_scale_before = config.pool_state.price_state.price_scale;
     for _ in 0..20 {
         helper.app.next_block(600);
         helper
@@ -1810,4 +1824,80 @@ fn swaps_after_ramp_and_repeg_profit_floor() {
             + (price_state.xcp_profit - Decimal256::one()) * f64_to_dec::<Decimal256>(0.25);
         assert!(price_state.xcp_profit_real > floor);
     }
+    let price_state = helper.query_config().unwrap().pool_state.price_state;
+    assert_ne!(price_state.price_scale, price_scale_before);
+}
+
+#[test]
+fn withdraw_after_ramp_keeps_profits_in_sync() {
+    let owner = Addr::unchecked("owner");
+
+    let test_coins = vec![TestCoin::native("uluna"), TestCoin::cw20("USDC")];
+
+    let params = ConcentratedPoolParams {
+        amp: f64_to_dec(10f64),
+        gamma: f64_to_dec(0.00018125),
+        mid_fee: f64_to_dec(0.0026),
+        out_fee: f64_to_dec(0.0045),
+        fee_gamma: f64_to_dec(0.00023),
+        repeg_profit_threshold: f64_to_dec(0.000002),
+        min_price_scale_delta: f64_to_dec(0.000146),
+        price_scale: Decimal::one(),
+        ma_half_time: 600,
+        track_asset_balances: None,
+    };
+    let mut helper = Helper::new(&owner, test_coins.clone(), params).unwrap();
+
+    let assets = vec![
+        helper.assets[&test_coins[0]].with_balance(1_000_000_000000u128),
+        helper.assets[&test_coins[1]].with_balance(1_000_000_000000u128),
+    ];
+    helper.provide_liquidity(&owner, &assets).unwrap();
+
+    let user = Addr::unchecked("user");
+    let offer_asset = helper.assets[&test_coins[0]].with_balance(400_000_000000u128);
+    helper.give_me_money(&[offer_asset.clone()], &user);
+    helper
+        .swap(&user, &offer_asset, Some(f64_to_dec(0.5)))
+        .unwrap();
+
+    helper.app.next_block(86400);
+
+    let future_time = helper.app.block_info().time.seconds() + 100_000;
+    let action = ConcentratedPoolUpdateParams::Promote(PromoteParams {
+        next_amp: f64_to_dec(10f64),
+        next_gamma: f64_to_dec(0.000145),
+        future_time,
+    });
+    helper.update_config(&owner, &action).unwrap();
+
+    // Nobody touches the pool until the ramp is over, then an LP withdraws first
+    helper.app.next_block(150_000);
+    let before = helper.query_config().unwrap().pool_state.price_state;
+    helper.withdraw_liquidity(&owner, 1_000000, vec![]).unwrap();
+    let after = helper.query_config().unwrap().pool_state.price_state;
+
+    // The ramp took a part of the real profit and xcp_profit moved by the same factor
+    assert!(after.xcp_profit_real < before.xcp_profit_real);
+    let real_ratio = after.xcp_profit_real / before.xcp_profit_real;
+    let ratio = after.xcp_profit / before.xcp_profit;
+    let diff = if ratio > real_ratio {
+        ratio - real_ratio
+    } else {
+        real_ratio - ratio
+    };
+    assert!(
+        diff < f64_to_dec::<Decimal256>(1e-12),
+        "{ratio} {real_ratio}"
+    );
+
+    // Swaps work right after
+    let small_offer = helper.assets[&test_coins[0]].with_balance(1_000000u128);
+    helper.give_me_money(
+        &[helper.assets[&test_coins[0]].with_balance(10_000000u128)],
+        &user,
+    );
+    helper
+        .swap(&user, &small_offer, Some(f64_to_dec(0.5)))
+        .unwrap();
 }

@@ -328,6 +328,21 @@ fn honours_the_price_protection_of_a_swap() {
             ContractError::MaxSpreadAssertion {}
         );
     }
+    // what the router sends to skip the check on every hop but the last
+    exec(
+        &mut app,
+        "user",
+        &converter,
+        &ExecuteMsg::Swap {
+            offer_asset: AssetInfo::native(OLD).with_balance(100u128),
+            ask_asset_info: Some(AssetInfo::native(NEW)),
+            belief_price: Some(cosmwasm_std::Decimal::MAX),
+            max_spread: None,
+            to: None,
+        },
+        &coins(100, OLD),
+    )
+    .unwrap();
     // within the spread asked for
     try_swap(Some("0.99"), Some("0.02")).unwrap();
     // a spread no pair accepts, and a price of zero
@@ -337,7 +352,7 @@ fn honours_the_price_protection_of_a_swap() {
     );
     try_swap(Some("0"), None).unwrap_err();
 
-    assert_eq!(balance(&app, "user", NEW), 300);
+    assert_eq!(balance(&app, "user", NEW), 400);
 }
 
 #[test]

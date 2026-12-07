@@ -21,9 +21,6 @@ pub enum ContractError {
     )]
     NotInstantiable {},
 
-    #[error("Operation is not supported")]
-    NotSupported {},
-
     #[error("Only {old} can be converted, into {new}")]
     AssetMismatch { old: String, new: String },
 

@@ -1,8 +1,10 @@
 use cosmwasm_std::{
-    attr, coins, ensure, entry_point, to_json_binary, wasm_execute, Api, Binary, Deps, DepsMut,
-    Env, MessageInfo, Order, Reply, Response, StdError, StdResult, SubMsg, SubMsgResult, Uint128,
+    attr, coins, ensure, entry_point, to_json_binary, wasm_execute, Api, Binary, Decimal, Deps,
+    DepsMut, Env, MessageInfo, Order, Reply, Response, StdError, StdResult, SubMsg, SubMsgResult,
+    Uint128,
 };
 use cw2::{get_contract_version, set_contract_version};
+use cw20::{Cw20QueryMsg, TokenInfoResponse};
 use cw_utils::nonpayable;
 
 use astroport::asset::{validate_native_denom, AssetInfo, AssetInfoExt};
@@ -32,6 +34,7 @@ pub fn instantiate(
     set_contract_version(deps.storage, CONTRACT_NAME, CONTRACT_VERSION)?;
     validate_native_denom(&msg.reward_denom)?;
     check_pools(deps.api, &msg.pools)?;
+    check_min_lp_staked(msg.min_lp_staked)?;
 
     CONFIG.save(
         deps.storage,
@@ -40,6 +43,7 @@ pub fn instantiate(
             incentives: deps.api.addr_validate(&msg.incentives)?,
             reward_denom: msg.reward_denom,
             pools: msg.pools,
+            min_lp_staked: msg.min_lp_staked,
         },
     )?;
     NEXT_REPLY_ID.save(deps.storage, &0)?;
@@ -63,6 +67,48 @@ fn check_pools(api: &dyn Api, pools: &[PoolWeight]) -> Result<(), ContractError>
     Ok(())
 }
 
+fn check_min_lp_staked(share: Decimal) -> Result<(), ContractError> {
+    ensure!(
+        share <= Decimal::one(),
+        ContractError::InvalidMinLpStaked {}
+    );
+    Ok(())
+}
+
+/// Total supply of a pool's LP token: a tokenfactory denom or a CW20
+fn lp_supply(deps: Deps, lp_token: &str) -> StdResult<Uint128> {
+    if lp_token.starts_with("factory/") {
+        Ok(deps.querier.query_supply(lp_token)?.amount)
+    } else {
+        Ok(deps
+            .querier
+            .query_wasm_smart::<TokenInfoResponse>(lp_token, &Cw20QueryMsg::TokenInfo {})?
+            .total_supply)
+    }
+}
+
+/// Whether enough of the pool's LP supply is staked in Incentives. Incentives gives what is
+/// streamed while nobody is staked to whoever stakes first, and a whole schedule to whoever
+/// is staked, however little.
+fn enough_staked(deps: Deps, config: &Config, lp_token: &str) -> bool {
+    let staked = deps
+        .querier
+        .query_wasm_smart::<PoolInfoResponse>(
+            &config.incentives,
+            &IncentivesQueryMsg::PoolInfo {
+                lp_token: lp_token.to_string(),
+            },
+        )
+        .map(|p| p.total_lp)
+        .unwrap_or_default();
+    if staked.is_zero() {
+        return false;
+    }
+    lp_supply(deps, lp_token).is_ok_and(|supply| {
+        Decimal::checked_from_ratio(staked, supply).is_ok_and(|share| share >= config.min_lp_staked)
+    })
+}
+
 #[cfg_attr(not(feature = "library"), entry_point)]
 pub fn execute(
     deps: DepsMut,
@@ -72,9 +118,11 @@ pub fn execute(
 ) -> Result<Response, ContractError> {
     match msg {
         ExecuteMsg::Distribute {} => distribute(deps, env, info),
-        ExecuteMsg::UpdateConfig { incentives, pools } => {
-            update_config(deps, info, incentives, pools)
-        }
+        ExecuteMsg::UpdateConfig {
+            incentives,
+            pools,
+            min_lp_staked,
+        } => update_config(deps, info, incentives, pools, min_lp_staked),
         ExecuteMsg::ProposeNewOwner { owner, expires_in } => {
             let config = CONFIG.load(deps.storage)?;
             propose_new_owner(
@@ -106,6 +154,13 @@ pub fn execute(
     }
 }
 
+/// Schedules on their way to Incentives are neither owed nor gone from the balance yet, so
+/// nothing may be split or re-listed from inside one of them.
+fn ensure_idle(deps: Deps) -> Result<(), ContractError> {
+    ensure!(SENT.is_empty(deps.storage), ContractError::InProgress {});
+    Ok(())
+}
+
 fn owed(deps: Deps) -> StdResult<Vec<(String, Uint128)>> {
     OWED.range(deps.storage, None, None, Order::Ascending)
         .collect()
@@ -113,6 +168,7 @@ fn owed(deps: Deps) -> StdResult<Vec<(String, Uint128)>> {
 
 fn distribute(deps: DepsMut, env: Env, info: MessageInfo) -> Result<Response, ContractError> {
     let config = CONFIG.load(deps.storage)?;
+    ensure_idle(deps.as_ref())?;
     // anything else sent here would be stuck
     ensure!(
         info.funds.iter().all(|c| c.denom == config.reward_denom),
@@ -153,23 +209,17 @@ fn distribute(deps: DepsMut, env: Env, info: MessageInfo) -> Result<Response, Co
         let amount = OWED
             .may_load(deps.storage, &pool.lp_token)?
             .unwrap_or_default();
+        if amount.is_zero() {
+            continue;
+        }
         let schedule = InputSchedule {
             reward: AssetInfo::native(&config.reward_denom).with_balance(amount),
             duration_periods: 1,
         };
-        // Incentives wants at least 1 unit per second, and gives what is streamed while
-        // nobody is staked to whoever stakes first
-        let staked = deps
-            .querier
-            .query_wasm_smart::<PoolInfoResponse>(
-                &config.incentives,
-                &IncentivesQueryMsg::PoolInfo {
-                    lp_token: pool.lp_token.clone(),
-                },
-            )
-            .map(|p| p.total_lp)
-            .unwrap_or_default();
-        if staked.is_zero() || IncentivesSchedule::from_input(&env, &schedule).is_err() {
+        // Incentives wants at least 1 unit per second
+        if IncentivesSchedule::from_input(&env, &schedule).is_err()
+            || !enough_staked(deps.as_ref(), &config, &pool.lp_token)
+        {
             attrs.push(attr("kept", format!("{}:{amount}", pool.lp_token)));
             continue;
         }
@@ -223,8 +273,10 @@ fn update_config(
     info: MessageInfo,
     incentives: Option<String>,
     pools: Option<Vec<PoolWeight>>,
+    min_lp_staked: Option<Decimal>,
 ) -> Result<Response, ContractError> {
     nonpayable(&info)?;
+    ensure_idle(deps.as_ref())?;
     let mut config = CONFIG.load(deps.storage)?;
     ensure!(info.sender == config.owner, ContractError::Unauthorized {});
     let mut attrs = vec![attr("action", "update_config")];
@@ -246,6 +298,11 @@ fn update_config(
             attrs.push(attr("pool", format!("{}:{}", pool.lp_token, pool.weight)));
         }
         config.pools = pools;
+    }
+    if let Some(share) = min_lp_staked {
+        check_min_lp_staked(share)?;
+        config.min_lp_staked = share;
+        attrs.push(attr("min_lp_staked", share.to_string()));
     }
     CONFIG.save(deps.storage, &config)?;
 

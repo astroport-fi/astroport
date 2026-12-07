@@ -621,6 +621,13 @@ pub fn reply(deps: DepsMut, env: Env, msg: Reply) -> Result<Response, ContractEr
             .querier
             .query_balance(&env.contract.address, &config.astro_denom)?
             .amount;
+        // The balance must have grown by everything converted, and must still cover every
+        // yASTRO and every unbonding: a converter that paid by staking would add claims too
+        let claims = TOKEN_INFO
+            .load(deps.storage)?
+            .total_supply
+            .checked_add(TOTAL_UNBONDING.load(deps.storage)?)?;
+        let expected = expected.max(claims);
         ensure!(
             balance >= expected,
             ContractError::ConversionShortfall { balance, expected }

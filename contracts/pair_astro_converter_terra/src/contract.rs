@@ -1,10 +1,11 @@
 #[cfg(not(feature = "library"))]
 use cosmwasm_std::entry_point;
 use cosmwasm_std::{
-    attr, coin, coins, ensure, Addr, Api, BankMsg, Binary, CosmosMsg, DepsMut, Empty, Env,
-    MessageInfo, Response, StdError, StdResult, Uint128,
+    attr, coin, coins, ensure, Addr, Api, BankMsg, Binary, CosmosMsg, Decimal, Deps, DepsMut,
+    Empty, Env, Fraction, MessageInfo, Response, StdError, StdResult, Uint128,
 };
 use cw2::{get_contract_version, set_contract_version};
+use cw20::{Cw20QueryMsg, TokenInfoResponse};
 use cw_storage_plus::Item;
 use cw_utils::{must_pay, nonpayable};
 use prost::Message;
@@ -12,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use astroport::asset::{validate_native_denom, AssetInfo, PairInfo};
 use astroport::common::{claim_ownership, drop_ownership_proposal, propose_new_owner};
+use astroport::pair::{DEFAULT_SLIPPAGE, MAX_ALLOWED_SLIPPAGE};
 use astroport::token_factory::tf_mint_msg;
 
 use crate::error::ContractError;
@@ -67,8 +69,9 @@ pub fn execute(
         ExecuteMsg::Swap {
             offer_asset,
             ask_asset_info,
+            belief_price,
+            max_spread,
             to,
-            ..
         } => {
             let config = CONFIG.load(deps.storage)?;
             let mismatch = || ContractError::AssetMismatch {
@@ -86,7 +89,14 @@ pub fn execute(
                 );
             }
             let sent = must_pay(&info, &config.old_astro_denom)?;
-            ensure!(sent == offer_asset.amount, mismatch());
+            ensure!(
+                sent == offer_asset.amount,
+                ContractError::AmountMismatch {
+                    sent,
+                    offer: offer_asset.amount
+                }
+            );
+            assert_max_spread(belief_price, max_spread)?;
 
             convert(deps, env, info.sender, config, sent, to)
         }
@@ -184,6 +194,32 @@ pub fn execute(
             .map_err(Into::into)
         }
     }
+}
+
+/// The pair's price protection, for a swap that always returns exactly the offer: it fails
+/// only when the caller believes the price is better than one to one by more than
+/// `max_spread`.
+fn assert_max_spread(
+    belief_price: Option<Decimal>,
+    max_spread: Option<Decimal>,
+) -> Result<(), ContractError> {
+    let max_spread = max_spread.unwrap_or(DEFAULT_SLIPPAGE.parse()?);
+    ensure!(
+        max_spread <= MAX_ALLOWED_SLIPPAGE.parse()?,
+        ContractError::MaxSpreadAssertion {}
+    );
+    if let Some(belief_price) = belief_price {
+        // expected return per unit offered is 1 / belief_price, against 1 actually returned
+        let expected = belief_price
+            .inv()
+            .ok_or_else(|| StdError::generic_err("Belief price must not be zero!"))?;
+        ensure!(
+            expected <= Decimal::one() || (expected - Decimal::one()) / expected <= max_spread,
+            ContractError::MaxSpreadAssertion {}
+        );
+    }
+
+    Ok(())
 }
 
 /// What can still be converted at `now`, or why nothing can.
@@ -326,6 +362,18 @@ fn update_config(
     Ok(Response::new().add_attributes(attrs))
 }
 
+/// Total supply of the pair's LP token: a tokenfactory denom or a CW20
+fn lp_supply(deps: Deps, lp_token: &str) -> StdResult<Uint128> {
+    if lp_token.starts_with("factory/") {
+        Ok(deps.querier.query_supply(lp_token)?.amount)
+    } else {
+        Ok(deps
+            .querier
+            .query_wasm_smart::<TokenInfoResponse>(lp_token, &Cw20QueryMsg::TokenInfo {})?
+            .total_supply)
+    }
+}
+
 fn validate_addrs(api: &dyn Api, addrs: &[String]) -> StdResult<Vec<Addr>> {
     addrs.iter().map(|a| api.addr_validate(a)).collect()
 }
@@ -345,16 +393,10 @@ fn init(deps: DepsMut, env: Env, params: InitParams) -> Result<(), ContractError
             && pair.pair_info.asset_infos.contains(&new),
         ContractError::WrongPairAssets {}
     );
-    // liquidity left in the pair would be stuck here for good
-    for denom in [&params.old_astro_denom, &params.new_astro_denom] {
-        let balance = deps.querier.query_balance(&env.contract.address, denom)?;
-        ensure!(
-            balance.amount.is_zero(),
-            ContractError::PairNotEmpty {
-                balance: balance.to_string()
-            }
-        );
-    }
+    // Liquidity providers couldn't withdraw anymore. Coins sent to the pair without providing
+    // are no one's: old ASTRO stays here for good, new ASTRO goes with the next `burn`.
+    let supply = lp_supply(deps.as_ref(), &pair.pair_info.liquidity_token)?;
+    ensure!(supply.is_zero(), ContractError::PairHasLiquidity { supply });
     ensure!(
         params.conversion_end > env.block.time.seconds(),
         ContractError::EndInThePast {}

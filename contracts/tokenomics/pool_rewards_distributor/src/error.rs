@@ -24,6 +24,12 @@ pub enum ContractError {
     #[error("At most {MAX_POOLS} pools, each listed once with a weight above zero")]
     InvalidPools {},
 
+    #[error("The minimum share of LP staked can't be above 1")]
+    InvalidMinLpStaked {},
+
+    #[error("A distribution is in progress")]
+    InProgress {},
+
     #[error("Contract can't be migrated!")]
     MigrationError {},
 }

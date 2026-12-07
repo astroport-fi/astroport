@@ -72,6 +72,6 @@ pub enum ContractError {
     #[error("Contract can't be migrated!")]
     MigrationError {},
 
-    #[error("The ASTRO conversion left {balance} of the new denom, expected at least {expected}")]
+    #[error("The ASTRO conversion left {balance} of the new denom, at least {expected} is needed")]
     ConversionShortfall { balance: Uint128, expected: Uint128 },
 }

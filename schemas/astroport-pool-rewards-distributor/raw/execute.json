@@ -3,7 +3,7 @@
   "title": "ExecuteMsg",
   "oneOf": [
     {
-      "description": "Splits everything received since the last call across the pools by weight, then schedules each pool's part in Incentives over the coming epoch. Anyone can call it, with or without funds. A part that can't be scheduled yet stays owed to its pool: too small for Incentives' minimum, nobody staked, or rejected by Incentives.",
+      "description": "Splits everything received since the last call across the pools by weight, then schedules each pool's part in Incentives over the coming epoch. Anyone can call it, with or without funds. A part that can't be scheduled yet stays owed to its pool: too small for Incentives' minimum, too little of the pool's LP staked, or rejected by Incentives.",
       "type": "object",
       "required": [
         "distribute"
@@ -30,6 +30,16 @@
               "type": [
                 "string",
                 "null"
+              ]
+            },
+            "min_lp_staked": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/Decimal"
+                },
+                {
+                  "type": "null"
+                }
               ]
             },
             "pools": {
@@ -102,6 +112,10 @@
     }
   ],
   "definitions": {
+    "Decimal": {
+      "description": "A fixed-point decimal value with 18 fractional digits, i.e. Decimal(1_000_000_000_000_000_000) == 1.0\n\nThe greatest possible value that can be represented is 340282366920938463463.374607431768211455 (which is (2^128 - 1) / 10^18)",
+      "type": "string"
+    },
     "PoolWeight": {
       "description": "A pool and its part of every distribution: `weight` over the sum of all weights.",
       "type": "object",

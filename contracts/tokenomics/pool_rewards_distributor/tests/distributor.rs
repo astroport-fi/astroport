@@ -1,7 +1,7 @@
 use cosmwasm_schema::cw_serde;
 use cosmwasm_std::{
-    coins, to_json_binary, Addr, Binary, Deps, DepsMut, Empty, Env, MessageInfo, Response,
-    StdError, StdResult, Timestamp, Uint128,
+    coins, to_json_binary, wasm_execute, Addr, Binary, Decimal, Deps, DepsMut, Empty, Env,
+    MessageInfo, Response, StdError, StdResult, Timestamp, Uint128,
 };
 use cw_storage_plus::{Item, Map};
 
@@ -36,11 +36,14 @@ const STAKED: Map<&str, Uint128> = Map::new("staked");
 const REJECT: Map<&str, ()> = Map::new("reject");
 const SCHEDULED: Map<&str, Uint128> = Map::new("scheduled");
 const CALLS: Item<u64> = Item::new("calls");
+/// A contract to call `distribute` on from inside every schedule
+const REENTER: Item<String> = Item::new("reenter");
 
 #[cw_serde]
 enum MockSetup {
     Staked { lp_token: String, amount: Uint128 },
     Reject { lp_token: String, reject: bool },
+    Reenter { distributor: Option<String> },
 }
 
 #[cw_serde]
@@ -67,6 +70,10 @@ fn mock_incentives() -> Box<dyn Contract<Empty>> {
                     REJECT.remove(deps.storage, &lp_token)
                 }
             }
+            MockExecute::Setup(MockSetup::Reenter { distributor }) => match distributor {
+                Some(distributor) => REENTER.save(deps.storage, &distributor)?,
+                None => REENTER.remove(deps.storage),
+            },
             MockExecute::Incentives(IncentivesExecuteMsg::Incentivize { lp_token, schedule }) => {
                 if REJECT.has(deps.storage, &lp_token) {
                     return Err(StdError::generic_err("rejected"));
@@ -78,6 +85,13 @@ fn mock_incentives() -> Box<dyn Contract<Empty>> {
                     Ok(s.unwrap_or_default() + schedule.reward.amount)
                 })?;
                 CALLS.update::<_, StdError>(deps.storage, |c| Ok(c + 1))?;
+                if let Some(distributor) = REENTER.may_load(deps.storage)? {
+                    return Ok(Response::new().add_message(wasm_execute(
+                        distributor,
+                        &ExecuteMsg::Distribute {},
+                        vec![],
+                    )?));
+                }
             }
             MockExecute::Incentives(_) => return Err(StdError::generic_err("unexpected")),
         }
@@ -165,18 +179,24 @@ impl Suite {
                     incentives: incentives.to_string(),
                     reward_denom: LUNA.to_string(),
                     pools,
+                    min_lp_staked: Decimal::permille(1),
                 },
                 &[],
                 "distributor",
                 Some(OWNER.to_string()),
             )
             .unwrap();
-        Suite {
+        let mut suite = Suite {
             app,
             distributor,
             incentives,
             code,
+        };
+        // every pool has 1000 LP tokens in existence
+        for lp in [ASTRO_LUNA, YASTRO_LUNA, LUNA_USDC] {
+            suite.mint("lp_holder", 1_000, lp);
         }
+        suite
     }
 
     fn mint(&mut self, to: &str, amount: u128, denom: &str) {
@@ -242,6 +262,7 @@ impl Suite {
             &ExecuteMsg::UpdateConfig {
                 incentives: None,
                 pools: Some(weights(pools)),
+                min_lp_staked: None,
             },
         )
     }
@@ -369,6 +390,74 @@ fn nothing_is_scheduled_for_a_pool_with_nobody_staked() {
 }
 
 #[test]
+fn a_few_units_staked_are_not_enough() {
+    let mut s = Suite::new();
+    // one staker with 9 of the 10000 LP tokens there are now: under the 0.1% asked for
+    s.mint("lp_holder", 9_000, YASTRO_LUNA);
+    s.set_staked(YASTRO_LUNA, 9);
+    s.deposit(10 * RUN).unwrap();
+    assert_eq!(s.scheduled(YASTRO_LUNA), 0);
+    assert_eq!(s.owed(), vec![(YASTRO_LUNA.to_string(), 4 * RUN)]);
+
+    s.set_staked(YASTRO_LUNA, 10);
+    s.distribute().unwrap();
+    assert_eq!(s.scheduled(YASTRO_LUNA), 4 * RUN);
+
+    // the owner sets the share, up to all of it
+    let set = |share: Decimal| ExecuteMsg::UpdateConfig {
+        incentives: None,
+        pools: None,
+        min_lp_staked: Some(share),
+    };
+    assert_eq!(
+        err(s.exec(OWNER, &set(Decimal::percent(101))).unwrap_err()),
+        ContractError::InvalidMinLpStaked {}
+    );
+    assert_eq!(
+        err(s.exec("anyone", &set(Decimal::one())).unwrap_err()),
+        ContractError::Unauthorized {}
+    );
+    // only the pools whose LP is all staked get theirs now
+    s.exec(OWNER, &set(Decimal::one())).unwrap();
+    s.deposit(10 * RUN).unwrap();
+    assert_eq!(s.scheduled(ASTRO_LUNA), 8 * RUN);
+    assert_eq!(s.scheduled(YASTRO_LUNA), 4 * RUN);
+    assert_eq!(s.owed(), vec![(YASTRO_LUNA.to_string(), 4 * RUN)]);
+}
+
+#[test]
+fn nothing_is_split_from_inside_a_schedule() {
+    let mut s = Suite::new();
+    let distributor = s.distributor.to_string();
+    s.setup(MockSetup::Reenter {
+        distributor: Some(distributor),
+    });
+
+    // While the first pool is being scheduled the other two parts are still in the balance.
+    // An Incentives that calls back is refused, so its schedules fail and every part stays
+    // owed, once.
+    s.deposit(10 * RUN).unwrap();
+    assert_eq!(s.scheduled(ASTRO_LUNA), 0);
+    assert_eq!(
+        s.owed(),
+        vec![
+            (ASTRO_LUNA.to_string(), 4 * RUN),
+            (LUNA_USDC.to_string(), 2 * RUN),
+            (YASTRO_LUNA.to_string(), 4 * RUN)
+        ]
+    );
+    assert_eq!(s.held(), 10 * RUN);
+
+    s.setup(MockSetup::Reenter { distributor: None });
+    s.distribute().unwrap();
+    assert_eq!(s.scheduled(ASTRO_LUNA), 4 * RUN);
+    assert_eq!(s.scheduled(YASTRO_LUNA), 4 * RUN);
+    assert_eq!(s.scheduled(LUNA_USDC), 2 * RUN);
+    assert_eq!(s.held(), 0);
+    assert!(s.owed().is_empty());
+}
+
+#[test]
 fn a_pool_incentives_rejects_or_does_not_know_keeps_its_part() {
     let mut s = Suite::with_pools(weights(&[
         (ASTRO_LUNA, 40),
@@ -415,6 +504,7 @@ fn changing_the_pools() {
         &ExecuteMsg::UpdateConfig {
             incentives: None,
             pools: Some(vec![]),
+            min_lp_staked: None,
         },
     );
     assert_eq!(err(e.unwrap_err()), ContractError::Unauthorized {});

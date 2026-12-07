@@ -31,6 +31,7 @@ cw2.workspace = true
 cw-utils.workspace = true
 thiserror.workspace = true
 astroport.workspace = true
+cw20 = "1.1"
 prost = "0.11.5"
 serde = { version = "1.0", features = ["derive"] }
 

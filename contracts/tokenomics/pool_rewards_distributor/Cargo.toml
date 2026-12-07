@@ -31,6 +31,7 @@ cw2.workspace = true
 cw-utils.workspace = true
 thiserror.workspace = true
 astroport.workspace = true
+cw20 = "1.1"
 
 [dev-dependencies]
 astroport-test = { path = "../../../packages/astroport_test" }

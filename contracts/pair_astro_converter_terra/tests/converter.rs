@@ -19,6 +19,8 @@ const NEW: &str = "factory/satellite/astro";
 const OWNER: &str = "satellite";
 const GUARDIAN: &str = "guardian";
 const CAP: u128 = 1_000_000;
+/// The mock pair's LP token, a tokenfactory denom so its supply is the bank's
+const LP: &str = "factory/pair/astroport/share";
 
 #[cosmwasm_schema::cw_serde]
 struct PairConfig {
@@ -43,7 +45,7 @@ fn mock_pair() -> Box<dyn Contract<Empty>> {
                 pair_info: PairInfo {
                     asset_infos,
                     contract_addr: env.contract.address,
-                    liquidity_token: "lp".to_string(),
+                    liquidity_token: LP.to_string(),
                     pair_type: PairType::Xyk {},
                 },
                 factory_addr: Addr::unchecked("factory"),
@@ -257,14 +259,20 @@ fn only_old_astro_in_and_new_astro_out() {
     .unwrap_err();
 
     // the funds must be exactly the offer, and only the old ASTRO
-    exec(
-        &mut app,
-        "user",
-        &converter,
-        &swap_msg(100, None),
-        &coins(99, OLD),
-    )
-    .unwrap_err();
+    assert_eq!(
+        err(exec(
+            &mut app,
+            "user",
+            &converter,
+            &swap_msg(100, None),
+            &coins(99, OLD)
+        )
+        .unwrap_err()),
+        ContractError::AmountMismatch {
+            sent: 99u128.into(),
+            offer: 100u128.into()
+        }
+    );
     exec(&mut app, "user", &converter, &swap_msg(100, None), &[]).unwrap_err();
     exec(
         &mut app,
@@ -287,6 +295,49 @@ fn only_old_astro_in_and_new_astro_out() {
 
     assert_eq!(state(&app, &converter).total_converted.u128(), 0);
     assert_eq!(supply(&app, NEW), 1_000);
+}
+
+#[test]
+fn honours_the_price_protection_of_a_swap() {
+    let (mut app, converter) = setup();
+    mint(&mut app, "user", 1_000, OLD);
+    let swap = |belief_price: Option<&str>, max_spread: Option<&str>| ExecuteMsg::Swap {
+        offer_asset: AssetInfo::native(OLD).with_balance(100u128),
+        ask_asset_info: None,
+        belief_price: belief_price.map(|p| p.parse().unwrap()),
+        max_spread: max_spread.map(|p| p.parse().unwrap()),
+        to: None,
+    };
+    let mut try_swap = |belief_price, max_spread| {
+        exec(
+            &mut app,
+            "user",
+            &converter,
+            &swap(belief_price, max_spread),
+            &coins(100, OLD),
+        )
+    };
+
+    // one to one, or expecting less than that
+    try_swap(Some("1"), None).unwrap();
+    try_swap(Some("2"), Some("0")).unwrap();
+    // expecting 200 for 100, or 1% more than one to one with the default 0.5% spread
+    for (belief_price, max_spread) in [(Some("0.5"), Some("0.01")), (Some("0.99"), None)] {
+        assert_eq!(
+            err(try_swap(belief_price, max_spread).unwrap_err()),
+            ContractError::MaxSpreadAssertion {}
+        );
+    }
+    // within the spread asked for
+    try_swap(Some("0.99"), Some("0.02")).unwrap();
+    // a spread no pair accepts, and a price of zero
+    assert_eq!(
+        err(try_swap(None, Some("0.51")).unwrap_err()),
+        ContractError::MaxSpreadAssertion {}
+    );
+    try_swap(Some("0"), None).unwrap_err();
+
+    assert_eq!(balance(&app, "user", NEW), 300);
 }
 
 #[test]
@@ -580,6 +631,14 @@ fn looks_like_an_empty_pair() {
         vec![AssetInfo::native(OLD), AssetInfo::native(NEW)]
     );
 
+    // the owner a pair reports is the one that can act on the converter
+    let config: astroport::pair::ConfigResponse = app
+        .wrap()
+        .query_wasm_smart(&converter, &QueryMsg::Config {})
+        .unwrap();
+    assert_eq!(config.owner, Addr::unchecked(OWNER));
+    assert_eq!(config.factory_addr, Addr::unchecked("factory"));
+
     let pool: PoolResponse = app
         .wrap()
         .query_wasm_smart(&converter, &QueryMsg::Pool {})
@@ -692,12 +751,43 @@ fn only_an_empty_pair_of_both_astro_denoms_becomes_the_converter() {
         ContractError::EndInThePast {}
     );
 
-    // liquidity in the pair would be stuck
-    mint(&mut app, pair.as_str(), 5, NEW);
-    assert!(matches!(
+    // a pair with liquidity: its providers couldn't withdraw anymore
+    mint(&mut app, "provider", 1_000, LP);
+    assert_eq!(
         err(migrate(&mut app, &pair, Some(params.clone())).unwrap_err()),
-        ContractError::PairNotEmpty { .. }
-    ));
+        ContractError::PairHasLiquidity {
+            supply: 1_000u128.into()
+        }
+    );
+    app.execute(
+        Addr::unchecked("provider"),
+        cosmwasm_std::BankMsg::Burn {
+            amount: coins(1_000, LP),
+        }
+        .into(),
+    )
+    .unwrap();
+
+    // Coins sent to the pair to get in the way don't: the old ASTRO stays where it is and
+    // isn't counted, the new ASTRO is burned by the next burn
+    mint(&mut app, pair.as_str(), 5, NEW);
+    mint(&mut app, pair.as_str(), 7, OLD);
+    migrate(&mut app, &pair, Some(params.clone())).unwrap();
+    assert_eq!(state(&app, &pair).total_converted.u128(), 0);
+    exec(&mut app, "anyone", &pair, &ExecuteMsg::Burn {}, &[]).unwrap();
+    assert_eq!(supply(&app, NEW), 0);
+    assert_eq!(balance(&app, pair.as_str(), OLD), 7);
+    mint(&mut app, "user", 10, OLD);
+    exec(
+        &mut app,
+        "user",
+        &pair,
+        &swap_msg(10, None),
+        &coins(10, OLD),
+    )
+    .unwrap();
+    assert_eq!(balance(&app, "user", NEW), 10);
+    assert_eq!(balance(&app, pair.as_str(), OLD), 7);
 
     // and it can't be instantiated on its own
     let code = app.store_code(converter_contract());

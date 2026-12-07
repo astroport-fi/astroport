@@ -6,7 +6,6 @@ use astroport::asset::{Asset, AssetInfo, AssetInfoExt};
 use astroport::pair::{
     ConfigResponse, PoolResponse, ReverseSimulationResponse, SimulationResponse,
 };
-use astroport::querier::query_factory_config;
 
 use crate::contract::convertible;
 use crate::error::ContractError;
@@ -23,16 +22,14 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> Result<Binary, ContractErro
             assets: empty_assets(&config),
             total_share: Uint128::zero(),
         })?),
-        QueryMsg::Config {} => {
-            let factory_config = query_factory_config(&deps.querier, &config.factory_addr)?;
-            Ok(to_json_binary(&ConfigResponse {
-                block_time_last: 0,
-                params: None,
-                owner: factory_config.owner,
-                factory_addr: config.factory_addr,
-                tracker_addr: None,
-            })?)
-        }
+        // the owner is the converter's, which is who can act on it
+        QueryMsg::Config {} => Ok(to_json_binary(&ConfigResponse {
+            block_time_last: 0,
+            params: None,
+            owner: config.owner,
+            factory_addr: config.factory_addr,
+            tracker_addr: None,
+        })?),
         QueryMsg::Share { .. } => Ok(to_json_binary(&empty_assets(&config))?),
         QueryMsg::Simulation {
             offer_asset,

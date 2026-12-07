@@ -1126,12 +1126,24 @@ fn token_metadata_and_marketing() {
 
 const NEW_ASTRO: &str = "factory/satellite/astro";
 
-/// Stands in for the converter: takes the old ASTRO and pays the new one from its balance,
-/// `short` units less than it should
+#[cw_serde]
+struct ConverterInit {
+    /// Units withheld from every conversion
+    short: Uint128,
+    /// Pay by staking the new ASTRO for itself in this yASTRO contract
+    stake_in: Option<String>,
+}
+
+/// Stands in for the converter: takes the old ASTRO and pays the new one from its balance
 fn mock_converter() -> Box<dyn Contract<Empty>> {
-    const SHORT: Item<Uint128> = Item::new("short");
-    fn instantiate(deps: DepsMut, _: Env, _: MessageInfo, short: Uint128) -> StdResult<Response> {
-        SHORT.save(deps.storage, &short)?;
+    const INIT: Item<ConverterInit> = Item::new("init");
+    fn instantiate(
+        deps: DepsMut,
+        _: Env,
+        _: MessageInfo,
+        init: ConverterInit,
+    ) -> StdResult<Response> {
+        INIT.save(deps.storage, &init)?;
         Ok(Response::new())
     }
     fn execute(
@@ -1142,10 +1154,19 @@ fn mock_converter() -> Box<dyn Contract<Empty>> {
     ) -> StdResult<Response> {
         assert_eq!(info.funds.len(), 1);
         assert_eq!(info.funds[0].denom, ASTRO);
-        let amount = info.funds[0].amount - SHORT.load(deps.storage)?;
-        Ok(Response::new().add_message(cosmwasm_std::BankMsg::Send {
-            to_address: info.sender.to_string(),
-            amount: coins(amount.u128(), NEW_ASTRO),
+        let init = INIT.load(deps.storage)?;
+        let amount = coins((info.funds[0].amount - init.short).u128(), NEW_ASTRO);
+        Ok(Response::new().add_message(match init.stake_in {
+            Some(yastro) => cosmwasm_std::CosmosMsg::from(cosmwasm_std::WasmMsg::Execute {
+                contract_addr: yastro,
+                msg: to_json_binary(&ExecuteMsg::Stake { recipient: None })?,
+                funds: amount,
+            }),
+            None => cosmwasm_std::BankMsg::Send {
+                to_address: info.sender.to_string(),
+                amount,
+            }
+            .into(),
         }))
     }
     fn query(_: Deps, _: Env, _: Empty) -> StdResult<Binary> {
@@ -1156,10 +1177,17 @@ fn mock_converter() -> Box<dyn Contract<Empty>> {
 
 impl Suite {
     fn converter(&mut self, short: u128) -> Addr {
+        self.converter_with(ConverterInit {
+            short: short.into(),
+            stake_in: None,
+        })
+    }
+
+    fn converter_with(&mut self, init: ConverterInit) -> Addr {
         let code = self.app.store_code(mock_converter());
         let converter = self
             .app
-            .instantiate_contract(code, a("owner"), &Uint128::new(short), &[], "conv", None)
+            .instantiate_contract(code, a("owner"), &init, &[], "conv", None)
             .unwrap();
         self.mint(&converter, 1_000_000, NEW_ASTRO);
         converter
@@ -1275,6 +1303,23 @@ fn migrate_reverts_unless_every_astro_is_converted() {
         }
     );
     assert_eq!(s.bank(&yastro, ASTRO), 1_000);
+
+    // A converter that pays in full but by staking for itself: the balance is right, and
+    // there are now 2000 yASTRO against 1005 ASTRO
+    let yastro_addr = yastro.to_string();
+    let staker = s.converter_with(ConverterInit {
+        short: Uint128::zero(),
+        stake_in: Some(yastro_addr),
+    });
+    let e = s.migrate(NEW_ASTRO, &staker).unwrap_err();
+    assert_eq!(
+        err(e),
+        ContractError::ConversionShortfall {
+            balance: 1_005u128.into(),
+            expected: 2_000u128.into()
+        }
+    );
+    assert_eq!(s.balance(&staker), 0);
 
     // the same denom, or one that is or was a reward
     let converter = s.converter(0);

@@ -45,8 +45,16 @@ pub enum ContractError {
     #[error("The pair must hold exactly the old and the new ASTRO denoms")]
     WrongPairAssets {},
 
-    #[error("The pair must be empty, it holds {balance}")]
-    PairNotEmpty { balance: String },
+    #[error("The pair has liquidity: {supply} LP tokens exist")]
+    PairHasLiquidity { supply: Uint128 },
+
+    #[error("Sent {sent} but the offer is {offer}")]
+    AmountMismatch { sent: Uint128, offer: Uint128 },
+
+    #[error(
+        "A conversion returns exactly the amount offered, which is outside the price asked for"
+    )]
+    MaxSpreadAssertion {},
 
     #[error("Migration from {contract} {version} is not supported")]
     MigrationError { contract: String, version: String },

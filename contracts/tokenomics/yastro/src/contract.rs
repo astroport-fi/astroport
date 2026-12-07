@@ -26,11 +26,14 @@ use astroport::incentives::{
 use astroport::pair::QueryMsg as PairQueryMsg;
 
 use crate::error::ContractError;
-use crate::msg::{ExecuteMsg, InstantiateMsg, MigrateMsg, QueryMsg, RewardState, StakingState};
+use crate::msg::{
+    ConverterExecuteMsg, ExecuteMsg, InstantiateMsg, MigrateMsg, QueryMsg, RewardState,
+    StakingState,
+};
 use crate::rewards::{deposit, pending, restore, settle, streams_at, take};
 use crate::state::{
-    Config, Unbonding, CLAIM_FOR, CONFIG, FORWARDS, NEXT_FORWARD_ID, OWNERSHIP_PROPOSAL,
-    REWARD_DENOMS, STREAMS, TOTAL_UNBONDING, UNBONDINGS,
+    Config, Unbonding, CLAIM_FOR, CONFIG, CONVERSION_EXPECTED, CONVERSION_REPLY_ID, FORWARDS,
+    NEXT_FORWARD_ID, OWNERSHIP_PROPOSAL, REWARD_DENOMS, STREAMS, TOTAL_UNBONDING, UNBONDINGS,
 };
 
 const CONTRACT_NAME: &str = env!("CARGO_PKG_NAME");
@@ -608,7 +611,23 @@ fn forward_pool_rewards(
 }
 
 #[cfg_attr(not(feature = "library"), entry_point)]
-pub fn reply(deps: DepsMut, _env: Env, msg: Reply) -> Result<Response, ContractError> {
+pub fn reply(deps: DepsMut, env: Env, msg: Reply) -> Result<Response, ContractError> {
+    if msg.id == CONVERSION_REPLY_ID {
+        // only called on success: the whole migration reverts if the conversion fails
+        let expected = CONVERSION_EXPECTED.load(deps.storage)?;
+        CONVERSION_EXPECTED.remove(deps.storage);
+        let config = CONFIG.load(deps.storage)?;
+        let balance = deps
+            .querier
+            .query_balance(&env.contract.address, &config.astro_denom)?
+            .amount;
+        ensure!(
+            balance >= expected,
+            ContractError::ConversionShortfall { balance, expected }
+        );
+        return Ok(Response::new().add_attribute("astro_converted_balance", balance));
+    }
+
     let (pool, reward) = FORWARDS.load(deps.storage, msg.id)?;
     FORWARDS.remove(deps.storage, msg.id);
     match msg.result {
@@ -787,9 +806,9 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
 }
 
 #[cfg_attr(not(feature = "library"), entry_point)]
-pub fn migrate(deps: DepsMut, _env: Env, _msg: MigrateMsg) -> Result<Response, ContractError> {
+pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> Result<Response, ContractError> {
     // Versions this one can migrate from
-    const SUPPORTED: &[&str] = &[];
+    const SUPPORTED: &[&str] = &["1.0.0"];
 
     let version = get_contract_version(deps.storage)?;
     ensure!(
@@ -797,7 +816,55 @@ pub fn migrate(deps: DepsMut, _env: Env, _msg: MigrateMsg) -> Result<Response, C
         ContractError::MigrationError {}
     );
     set_contract_version(deps.storage, CONTRACT_NAME, CONTRACT_VERSION)?;
-    Ok(Response::new()
+
+    // 1.0.0 -> 1.1.0: the staked ASTRO moves to another denom, converted one to one
+    let mut config = CONFIG.load(deps.storage)?;
+    let old_denom = config.astro_denom.clone();
+    validate_native_denom(&msg.astro_denom)?;
+    ensure!(
+        msg.astro_denom != old_denom,
+        ContractError::MigrationError {}
+    );
+    // a denom that was ever a reward has a stream, and the staked denom can't have one
+    ensure!(
+        !REWARD_DENOMS.load(deps.storage)?.contains(&msg.astro_denom)
+            && !STREAMS.has(deps.storage, &msg.astro_denom),
+        ContractError::StakedDenomAsReward {
+            denom: msg.astro_denom
+        }
+    );
+    let converter = deps.api.addr_validate(&msg.converter)?;
+    config.astro_denom = msg.astro_denom;
+    CONFIG.save(deps.storage, &config)?;
+
+    let mut response = Response::new()
         .add_attribute("previous_contract_version", version.version)
-        .add_attribute("new_contract_version", CONTRACT_VERSION))
+        .add_attribute("new_contract_version", CONTRACT_VERSION)
+        .add_attribute("previous_astro_denom", &old_denom)
+        .add_attribute("astro_denom", &config.astro_denom);
+
+    // everything staked or unbonding is held in the old denom
+    let old_balance = deps
+        .querier
+        .query_balance(&env.contract.address, &old_denom)?
+        .amount;
+    if !old_balance.is_zero() {
+        let new_balance = deps
+            .querier
+            .query_balance(&env.contract.address, &config.astro_denom)?
+            .amount;
+        CONVERSION_EXPECTED.save(deps.storage, &new_balance.checked_add(old_balance)?)?;
+        response = response
+            .add_submessage(SubMsg::reply_on_success(
+                wasm_execute(
+                    converter,
+                    &ConverterExecuteMsg::Convert { receiver: None },
+                    vec![coin(old_balance.u128(), old_denom)],
+                )?,
+                CONVERSION_REPLY_ID,
+            ))
+            .add_attribute("astro_converted", old_balance);
+    }
+
+    Ok(response)
 }

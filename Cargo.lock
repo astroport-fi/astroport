@@ -465,6 +465,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "astroport-pair-converter-terra"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "astroport 5.18.0",
+ "astroport-test",
+ "cosmwasm-schema",
+ "cosmwasm-std",
+ "cw-storage-plus 1.2.0",
+ "cw-utils 1.0.3",
+ "cw2 1.1.2",
+ "prost 0.11.9",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "astroport-pair-exit-only"
 version = "1.0.0"
 dependencies = [
@@ -590,6 +607,21 @@ dependencies = [
  "cw-storage-plus 1.2.0",
  "cw20 1.1.2",
  "itertools 0.12.1",
+ "thiserror",
+]
+
+[[package]]
+name = "astroport-pool-rewards-distributor"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "astroport 5.18.0",
+ "astroport-test",
+ "cosmwasm-schema",
+ "cosmwasm-std",
+ "cw-storage-plus 1.2.0",
+ "cw-utils 1.0.3",
+ "cw2 1.1.2",
  "thiserror",
 ]
 
@@ -782,7 +814,7 @@ dependencies = [
 
 [[package]]
 name = "astroport-yastro"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "astroport 5.18.0",

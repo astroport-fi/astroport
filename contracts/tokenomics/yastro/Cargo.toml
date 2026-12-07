@@ -1,6 +1,6 @@
 [package]
 name = "astroport-yastro"
-version = "1.0.0"
+version = "1.1.0"
 authors = ["Astroport"]
 edition = "2021"
 description = "yASTRO: stake ASTRO for a transferable CW20 that earns protocol fees, with a 7-day unbonding"

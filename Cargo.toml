@@ -7,6 +7,7 @@ members = [
     "contracts/pair_stable",
     "contracts/pair_concentrated",
     "contracts/pair_astro_converter",
+    "contracts/pair_astro_converter_terra",
     "contracts/pair_transmuter",
     "contracts/pair_concentrated_duality",
     "contracts/pair_concentrated_sale_tax",

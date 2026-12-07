@@ -1,0 +1,39 @@
+[package]
+name = "astroport-pair-converter-terra"
+version = "1.0.0"
+authors = ["Astroport"]
+edition = "2021"
+description = "One-way converter from ASTRO bridged from Neutron to the Terra native ASTRO, exposed as an Astroport pair"
+license = "GPL-3.0-only"
+repository = "https://github.com/astroport-fi/astroport"
+homepage = "https://astroport.fi"
+
+exclude = [
+    # Those files are rust-optimizer artifacts. You might want to commit them for convenience but they should not be part of the source code publication.
+    "contract.wasm",
+    "hash.txt",
+]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# for more explicit tests, cargo test --features=backtraces
+backtraces = ["cosmwasm-std/backtraces"]
+# use library feature to disable all instantiate/execute/query exports
+library = []
+
+[dependencies]
+cosmwasm-schema.workspace = true
+cosmwasm-std = { workspace = true, features = ["cosmwasm_1_1", "stargate"] }
+cw-storage-plus.workspace = true
+cw2.workspace = true
+cw-utils.workspace = true
+thiserror.workspace = true
+astroport.workspace = true
+prost = "0.11.5"
+serde = { version = "1.0", features = ["derive"] }
+
+[dev-dependencies]
+astroport-test = { path = "../../packages/astroport_test" }
+anyhow = "1"

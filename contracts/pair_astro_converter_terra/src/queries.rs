@@ -67,8 +67,8 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> Result<Binary, ContractErro
         }
         QueryMsg::Converter {} => {
             let total_converted = TOTAL_CONVERTED.load(deps.storage)?;
-            let left = convertible(&config, total_converted, env.block.time.seconds())
-                .unwrap_or_default();
+            let left =
+                convertible(&config, total_converted, env.block.time.seconds()).unwrap_or_default();
 
             Ok(to_json_binary(&ConverterResponse {
                 owner: config.owner,

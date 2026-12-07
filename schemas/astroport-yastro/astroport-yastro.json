@@ -1,6 +1,6 @@
 {
   "contract_name": "astroport-yastro",
-  "contract_version": "1.0.0",
+  "contract_version": "1.1.0",
   "idl_version": "1.0.0",
   "instantiate": {
     "$schema": "http://json-schema.org/draft-07/schema#",
@@ -1142,7 +1142,22 @@
   "migrate": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "title": "MigrateMsg",
+    "description": "Moves the staked ASTRO from the denom bridged from Neutron to the Terra native one.",
     "type": "object",
+    "required": [
+      "astro_denom",
+      "converter"
+    ],
+    "properties": {
+      "astro_denom": {
+        "description": "The ASTRO denom staked from now on",
+        "type": "string"
+      },
+      "converter": {
+        "description": "Contract that converts the current ASTRO denom into `astro_denom`, one to one",
+        "type": "string"
+      }
+    },
     "additionalProperties": false
   },
   "sudo": null,

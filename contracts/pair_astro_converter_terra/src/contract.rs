@@ -80,7 +80,10 @@ pub fn execute(
                 mismatch()
             );
             if let Some(ask) = ask_asset_info {
-                ensure!(ask == AssetInfo::native(&config.new_astro_denom), mismatch());
+                ensure!(
+                    ask == AssetInfo::native(&config.new_astro_denom),
+                    mismatch()
+                );
             }
             let sent = must_pay(&info, &config.old_astro_denom)?;
             ensure!(sent == offer_asset.amount, mismatch());
@@ -266,9 +269,8 @@ fn burn(deps: DepsMut, env: Env, info: MessageInfo) -> Result<Response, Contract
         attr("burned", balance),
     ]);
     if !balance.is_zero() {
-        TOTAL_BURNED.update::<_, ContractError>(deps.storage, |total| {
-            Ok(total.checked_add(balance)?)
-        })?;
+        TOTAL_BURNED
+            .update::<_, ContractError>(deps.storage, |total| Ok(total.checked_add(balance)?))?;
         response = response.add_message(BankMsg::Burn {
             amount: coins(balance.u128(), config.new_astro_denom),
         });

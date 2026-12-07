@@ -217,12 +217,8 @@ impl Suite {
     }
 
     fn exec(&mut self, sender: &str, msg: &ExecuteMsg) -> anyhow::Result<AppResponse> {
-        self.app.execute_contract(
-            Addr::unchecked(sender),
-            self.distributor.clone(),
-            msg,
-            &[],
-        )
+        self.app
+            .execute_contract(Addr::unchecked(sender), self.distributor.clone(), msg, &[])
     }
 
     /// The Maker depositing `amount` LUNA
@@ -323,7 +319,11 @@ fn splits_by_weight_and_schedules_everything() {
 
 #[test]
 fn rounding_dust_goes_to_the_last_pool() {
-    let mut s = Suite::with_pools(weights(&[(ASTRO_LUNA, 1), (YASTRO_LUNA, 1), (LUNA_USDC, 1)]));
+    let mut s = Suite::with_pools(weights(&[
+        (ASTRO_LUNA, 1),
+        (YASTRO_LUNA, 1),
+        (LUNA_USDC, 1),
+    ]));
     for lp in [ASTRO_LUNA, YASTRO_LUNA, LUNA_USDC] {
         s.set_staked(lp, 1);
     }

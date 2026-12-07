@@ -16,7 +16,9 @@ pub enum ContractError {
     #[error("Unauthorized")]
     Unauthorized {},
 
-    #[error("This contract is created by migrating an empty Astroport pair, it cannot be instantiated")]
+    #[error(
+        "This contract is created by migrating an empty Astroport pair, it cannot be instantiated"
+    )]
     NotInstantiable {},
 
     #[error("Operation is not supported")]

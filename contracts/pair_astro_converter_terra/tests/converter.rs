@@ -181,7 +181,14 @@ fn converts_one_to_one_and_burns_the_old_astro() {
     mint(&mut app, "user", 1_000, OLD);
 
     // the pair interface the router uses
-    exec(&mut app, "user", &converter, &swap_msg(400, None), &coins(400, OLD)).unwrap();
+    exec(
+        &mut app,
+        "user",
+        &converter,
+        &swap_msg(400, None),
+        &coins(400, OLD),
+    )
+    .unwrap();
     assert_eq!(balance(&app, "user", NEW), 400);
     assert_eq!(balance(&app, "user", OLD), 600);
     assert_eq!(supply(&app, OLD), 600);
@@ -203,7 +210,11 @@ fn converts_one_to_one_and_burns_the_old_astro() {
     assert_eq!(supply(&app, NEW), 1_000);
 
     // nothing ever stays in the converter
-    assert!(app.wrap().query_all_balances(&converter).unwrap().is_empty());
+    assert!(app
+        .wrap()
+        .query_all_balances(&converter)
+        .unwrap()
+        .is_empty());
     let state = state(&app, &converter);
     assert_eq!(state.total_converted.u128(), 1_000);
     assert_eq!(state.convertible.u128(), CAP - 1_000);
@@ -246,7 +257,14 @@ fn only_old_astro_in_and_new_astro_out() {
     .unwrap_err();
 
     // the funds must be exactly the offer, and only the old ASTRO
-    exec(&mut app, "user", &converter, &swap_msg(100, None), &coins(99, OLD)).unwrap_err();
+    exec(
+        &mut app,
+        "user",
+        &converter,
+        &swap_msg(100, None),
+        &coins(99, OLD),
+    )
+    .unwrap_err();
     exec(&mut app, "user", &converter, &swap_msg(100, None), &[]).unwrap_err();
     exec(
         &mut app,
@@ -276,21 +294,63 @@ fn never_mints_past_the_cap() {
     let (mut app, converter) = setup();
     mint(&mut app, "user", CAP + 10, OLD);
 
-    exec(&mut app, "user", &converter, &swap_msg(CAP - 5, None), &coins(CAP - 5, OLD)).unwrap();
+    exec(
+        &mut app,
+        "user",
+        &converter,
+        &swap_msg(CAP - 5, None),
+        &coins(CAP - 5, OLD),
+    )
+    .unwrap();
     assert_eq!(
-        err(exec(&mut app, "user", &converter, &swap_msg(6, None), &coins(6, OLD)).unwrap_err()),
+        err(exec(
+            &mut app,
+            "user",
+            &converter,
+            &swap_msg(6, None),
+            &coins(6, OLD)
+        )
+        .unwrap_err()),
         ContractError::CapExceeded {
             amount: 6u128.into(),
             left: 5u128.into()
         }
     );
-    exec(&mut app, "user", &converter, &swap_msg(5, None), &coins(5, OLD)).unwrap();
-    exec(&mut app, "user", &converter, &swap_msg(1, None), &coins(1, OLD)).unwrap_err();
+    exec(
+        &mut app,
+        "user",
+        &converter,
+        &swap_msg(5, None),
+        &coins(5, OLD),
+    )
+    .unwrap();
+    exec(
+        &mut app,
+        "user",
+        &converter,
+        &swap_msg(1, None),
+        &coins(1, OLD),
+    )
+    .unwrap_err();
     assert_eq!(supply(&app, NEW), CAP);
 
     // burning new ASTRO doesn't free up room to mint more
-    exec(&mut app, "user", &converter, &ExecuteMsg::Burn {}, &coins(100, NEW)).unwrap();
-    exec(&mut app, "user", &converter, &swap_msg(1, None), &coins(1, OLD)).unwrap_err();
+    exec(
+        &mut app,
+        "user",
+        &converter,
+        &ExecuteMsg::Burn {},
+        &coins(100, NEW),
+    )
+    .unwrap();
+    exec(
+        &mut app,
+        "user",
+        &converter,
+        &swap_msg(1, None),
+        &coins(1, OLD),
+    )
+    .unwrap_err();
 
     // the owner can't set the cap below what is already out
     let lower = ExecuteMsg::UpdateConfig {
@@ -314,11 +374,25 @@ fn closes_at_the_end() {
     let end = state(&app, &converter).conversion_end;
 
     app.update_block(|b| b.time = b.time.plus_seconds(999));
-    exec(&mut app, "user", &converter, &swap_msg(10, None), &coins(10, OLD)).unwrap();
+    exec(
+        &mut app,
+        "user",
+        &converter,
+        &swap_msg(10, None),
+        &coins(10, OLD),
+    )
+    .unwrap();
 
     app.update_block(|b| b.time = b.time.plus_seconds(1));
     assert_eq!(
-        err(exec(&mut app, "user", &converter, &swap_msg(10, None), &coins(10, OLD)).unwrap_err()),
+        err(exec(
+            &mut app,
+            "user",
+            &converter,
+            &swap_msg(10, None),
+            &coins(10, OLD)
+        )
+        .unwrap_err()),
         ContractError::Closed { end }
     );
     assert_eq!(state(&app, &converter).convertible.u128(), 0);
@@ -339,7 +413,14 @@ fn closes_at_the_end() {
         ContractError::Unauthorized {}
     );
     exec(&mut app, OWNER, &converter, &update(end + 500), &[]).unwrap();
-    exec(&mut app, "user", &converter, &swap_msg(10, None), &coins(10, OLD)).unwrap();
+    exec(
+        &mut app,
+        "user",
+        &converter,
+        &swap_msg(10, None),
+        &coins(10, OLD),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -356,7 +437,14 @@ fn a_guardian_pauses_at_once_and_only_the_owner_unpauses() {
     assert_eq!(state(&app, &converter).convertible.u128(), 0);
 
     assert_eq!(
-        err(exec(&mut app, "user", &converter, &swap_msg(10, None), &coins(10, OLD)).unwrap_err()),
+        err(exec(
+            &mut app,
+            "user",
+            &converter,
+            &swap_msg(10, None),
+            &coins(10, OLD)
+        )
+        .unwrap_err()),
         ContractError::Paused {}
     );
     assert_eq!(
@@ -382,14 +470,28 @@ fn a_guardian_pauses_at_once_and_only_the_owner_unpauses() {
 
     // burning still works while paused
     mint(&mut app, "user", 50, NEW);
-    exec(&mut app, "user", &converter, &ExecuteMsg::Burn {}, &coins(50, NEW)).unwrap();
+    exec(
+        &mut app,
+        "user",
+        &converter,
+        &ExecuteMsg::Burn {},
+        &coins(50, NEW),
+    )
+    .unwrap();
 
     assert_eq!(
         err(exec(&mut app, GUARDIAN, &converter, &ExecuteMsg::Unpause {}, &[]).unwrap_err()),
         ContractError::Unauthorized {}
     );
     exec(&mut app, OWNER, &converter, &ExecuteMsg::Unpause {}, &[]).unwrap();
-    exec(&mut app, "user", &converter, &swap_msg(10, None), &coins(10, OLD)).unwrap();
+    exec(
+        &mut app,
+        "user",
+        &converter,
+        &swap_msg(10, None),
+        &coins(10, OLD),
+    )
+    .unwrap();
 
     // the owner can pause too, and swap guardians
     exec(&mut app, OWNER, &converter, &ExecuteMsg::Pause {}, &[]).unwrap();
@@ -412,7 +514,14 @@ fn a_guardian_pauses_at_once_and_only_the_owner_unpauses() {
         vec![Addr::unchecked("guardian2")]
     );
     exec(&mut app, GUARDIAN, &converter, &ExecuteMsg::Pause {}, &[]).unwrap_err();
-    exec(&mut app, "guardian2", &converter, &ExecuteMsg::Pause {}, &[]).unwrap();
+    exec(
+        &mut app,
+        "guardian2",
+        &converter,
+        &ExecuteMsg::Pause {},
+        &[],
+    )
+    .unwrap();
 }
 
 #[test]
@@ -421,20 +530,38 @@ fn burns_new_astro_and_counts_it() {
     mint(&mut app, "maker", 1_000, NEW);
     mint(&mut app, "maker", 1_000, OLD);
 
-    exec(&mut app, "maker", &converter, &ExecuteMsg::Burn {}, &coins(300, NEW)).unwrap();
+    exec(
+        &mut app,
+        "maker",
+        &converter,
+        &ExecuteMsg::Burn {},
+        &coins(300, NEW),
+    )
+    .unwrap();
     assert_eq!(supply(&app, NEW), 700);
     assert_eq!(state(&app, &converter).total_burned.u128(), 300);
 
     // a plain transfer is burned by the next call, from anyone
-    app.send_tokens(Addr::unchecked("maker"), converter.clone(), &coins(200, NEW))
-        .unwrap();
+    app.send_tokens(
+        Addr::unchecked("maker"),
+        converter.clone(),
+        &coins(200, NEW),
+    )
+    .unwrap();
     exec(&mut app, "anyone", &converter, &ExecuteMsg::Burn {}, &[]).unwrap();
     assert_eq!(supply(&app, NEW), 500);
     assert_eq!(state(&app, &converter).total_burned.u128(), 500);
 
     // nothing to burn is fine; anything but the new ASTRO is refused
     exec(&mut app, "anyone", &converter, &ExecuteMsg::Burn {}, &[]).unwrap();
-    exec(&mut app, "maker", &converter, &ExecuteMsg::Burn {}, &coins(10, OLD)).unwrap_err();
+    exec(
+        &mut app,
+        "maker",
+        &converter,
+        &ExecuteMsg::Burn {},
+        &coins(10, OLD),
+    )
+    .unwrap_err();
     assert_eq!(supply(&app, OLD), 1_000);
     assert_eq!(state(&app, &converter).total_converted.u128(), 0);
 }
@@ -621,8 +748,22 @@ fn owner_only_settings_and_ownership() {
         &[],
     )
     .unwrap();
-    exec(&mut app, "user", &converter, &ExecuteMsg::ClaimOwnership {}, &[]).unwrap_err();
-    exec(&mut app, "new_owner", &converter, &ExecuteMsg::ClaimOwnership {}, &[]).unwrap();
+    exec(
+        &mut app,
+        "user",
+        &converter,
+        &ExecuteMsg::ClaimOwnership {},
+        &[],
+    )
+    .unwrap_err();
+    exec(
+        &mut app,
+        "new_owner",
+        &converter,
+        &ExecuteMsg::ClaimOwnership {},
+        &[],
+    )
+    .unwrap();
     assert_eq!(state(&app, &converter).owner, Addr::unchecked("new_owner"));
     exec(&mut app, OWNER, &converter, &ExecuteMsg::Unpause {}, &[]).unwrap_err();
 }

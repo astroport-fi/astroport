@@ -1,0 +1,53 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "InstantiateMsg",
+  "type": "object",
+  "required": [
+    "incentives",
+    "owner",
+    "pools",
+    "reward_denom"
+  ],
+  "properties": {
+    "incentives": {
+      "type": "string"
+    },
+    "owner": {
+      "description": "Address allowed to change the pools and the Incentives contract",
+      "type": "string"
+    },
+    "pools": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/PoolWeight"
+      }
+    },
+    "reward_denom": {
+      "description": "The native denom distributed, e.g. `uluna`",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "PoolWeight": {
+      "description": "A pool and its part of every distribution: `weight` over the sum of all weights.",
+      "type": "object",
+      "required": [
+        "lp_token",
+        "weight"
+      ],
+      "properties": {
+        "lp_token": {
+          "description": "The pool's LP token as Incentives knows it: a CW20 address or a tokenfactory denom",
+          "type": "string"
+        },
+        "weight": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

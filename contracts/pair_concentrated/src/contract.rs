@@ -34,7 +34,7 @@ use crate::utils::{
     accumulate_prices, assert_max_spread, assert_slippage_tolerance, before_swap_check,
     calc_last_prices, calc_provide_fee, check_asset_infos, check_assets, check_cw20_in_pool,
     check_pair_registered, compute_swap, get_share_in_assets, mint_liquidity_token_message,
-    query_pools,
+    query_pools, reset_price_state,
 };
 
 /// Contract name that is used for migration.
@@ -112,6 +112,7 @@ pub fn instantiate(
             last_price_update: env.block.time.seconds(),
             xcp_profit: Decimal256::zero(),
             xcp_profit_real: Decimal256::zero(),
+            xcp_profit_base: None,
         },
     };
 
@@ -930,16 +931,37 @@ fn update_config(
 }
 
 #[cfg_attr(not(feature = "library"), entry_point)]
-pub fn migrate(deps: DepsMut, _env: Env, _msg: MigrateMsg) -> Result<Response, ContractError> {
+pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> Result<Response, ContractError> {
     let contract_version = get_contract_version(deps.storage)?;
 
     match contract_version.contract.as_ref() {
         "astroport-pair-concentrated" => match contract_version.version.as_ref() {
             "1.2.6" | "1.2.7" | "1.2.10" | "1.2.11" | "1.2.12" | "1.2.13" | "1.2.14" | "1.2.15"
-            | "1.2.16" | "1.2.17" => {}
+            | "1.2.16" | "1.2.17" | "1.2.18" => {}
             _ => return Err(ContractError::MigrationError {}),
         },
         _ => return Err(ContractError::MigrationError {}),
+    }
+
+    let mut attrs = vec![];
+    if let Some(market_price) = msg.reset_price {
+        let mut config = CONFIG.load(deps.storage)?;
+        let precisions = Precisions::new(deps.storage)?;
+        let pools = query_pools(deps.querier, &env.contract.address, &config, &precisions)?;
+        let xs = pools.iter().map(|pool| pool.amount).collect_vec();
+        let total_lp = query_supply(&deps.querier, &config.pair_info.liquidity_token)?
+            .to_decimal256(LP_TOKEN_PRECISION)?;
+
+        reset_price_state(&mut config, &env, &xs, total_lp, market_price.into())?;
+        CONFIG.save(deps.storage, &config)?;
+
+        let price_state = &config.pool_state.price_state;
+        attrs.extend([
+            attr("action", "reset_price_state"),
+            attr("price_scale", price_state.price_scale.to_string()),
+            attr("oracle_price", price_state.oracle_price.to_string()),
+            attr("xcp_profit_base", price_state.xcp_profit_real.to_string()),
+        ]);
     }
 
     set_contract_version(deps.storage, CONTRACT_NAME, CONTRACT_VERSION)?;
@@ -948,5 +970,6 @@ pub fn migrate(deps: DepsMut, _env: Env, _msg: MigrateMsg) -> Result<Response, C
         .add_attribute("previous_contract_name", &contract_version.contract)
         .add_attribute("previous_contract_version", &contract_version.version)
         .add_attribute("new_contract_name", CONTRACT_NAME)
-        .add_attribute("new_contract_version", CONTRACT_VERSION))
+        .add_attribute("new_contract_version", CONTRACT_VERSION)
+        .add_attributes(attrs))
 }

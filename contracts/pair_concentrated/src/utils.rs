@@ -14,7 +14,7 @@ use crate::consts::{
     DEFAULT_SLIPPAGE, MAX_ALLOWED_SLIPPAGE, N, OFFER_PERCENT, TWAP_PRECISION_DEC, TWO,
 };
 use crate::error::ContractError;
-use crate::math::{calc_d, calc_y};
+use crate::math::{calc_d, calc_y, get_xcp};
 use crate::state::{Config, PoolParams, Precisions, PriceState};
 
 /// Helper function to check the given asset infos are valid.
@@ -436,6 +436,104 @@ pub fn check_pair_registered(
         .map(|inner| inner.is_some())
 }
 
+/// Resets the price state of a pool whose oracle and price scale were manipulated.
+///
+/// Spot price rises with price scale up to a peak, then falls as the pool gets too lopsided.
+/// Along the rising side, price scale is set to the first value at which the spot price equals
+/// `market_price`, so the reset itself creates no arbitrage. When the current balances can't
+/// reach the market price, price scale is set to the peak, the closest the pool can get.
+///
+/// The oracle and last price are set to `market_price`, and the profit figures are re-based on
+/// the pool's current virtual price. The pool then repegs towards the market like a fresh pool,
+/// paying for it out of the fees it earns from here on.
+///
+/// * **xs** - pool balances, not scaled by price scale
+pub fn reset_price_state(
+    config: &mut Config,
+    env: &Env,
+    xs: &[Decimal256],
+    total_lp: Decimal256,
+    market_price: Decimal256,
+) -> Result<(), ContractError> {
+    if market_price.is_zero() || total_lp.is_zero() || xs.iter().any(|x| x.is_zero()) {
+        return Err(StdError::generic_err("Can't reset the price state of an empty pool").into());
+    }
+
+    let mut probe = config.clone();
+    let mut spot_at = |scale: Decimal256| -> StdResult<Decimal256> {
+        probe.pool_state.price_state.price_scale = scale;
+        calc_last_prices(xs, &probe, env)
+    };
+
+    // Walk up the rising side of the spot price curve in 2% steps
+    let step = Decimal256::percent(102);
+    let ceiling = market_price * Decimal256::from_ratio(16u8, 1u8);
+    let mut prev_scale = market_price / Decimal256::from_ratio(2u8, 1u8);
+    let mut prev_spot = spot_at(prev_scale)?;
+    if prev_spot >= market_price {
+        return Err(
+            StdError::generic_err("Market price is below the pool's reachable range").into(),
+        );
+    }
+    let mut before_prev_scale = prev_scale;
+    let price_scale = loop {
+        let scale = prev_scale * step;
+        if scale > ceiling {
+            return Err(StdError::generic_err("No price scale matches the market price").into());
+        }
+        let spot = spot_at(scale)?;
+
+        if spot >= market_price {
+            // Crossed the market price: bisect between the last two steps
+            let (mut lo, mut hi) = (prev_scale, scale);
+            for _ in 0..64 {
+                let mid = (lo + hi) / Decimal256::from_ratio(2u8, 1u8);
+                if spot_at(mid)? >= market_price {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            break hi;
+        }
+
+        if spot < prev_spot {
+            // Passed the peak without reaching the market price: locate the peak
+            let (mut lo, mut hi) = (before_prev_scale, scale);
+            let three = Decimal256::from_ratio(3u8, 1u8);
+            for _ in 0..64 {
+                let third = (hi - lo) / three;
+                let (m1, m2) = (lo + third, hi - third);
+                if spot_at(m1)? < spot_at(m2)? {
+                    lo = m1;
+                } else {
+                    hi = m2;
+                }
+            }
+            break (lo + hi) / Decimal256::from_ratio(2u8, 1u8);
+        }
+
+        before_prev_scale = prev_scale;
+        prev_scale = scale;
+        prev_spot = spot;
+    };
+
+    let amp_gamma = config.pool_state.get_amp_gamma(env);
+    let d = calc_d(&[xs[0], xs[1] * price_scale], &amp_gamma)?;
+    let virtual_price = get_xcp(d, price_scale) / total_lp;
+
+    let price_state = &mut config.pool_state.price_state;
+    price_state.price_scale = price_scale;
+    price_state.oracle_price = market_price;
+    price_state.last_price = market_price;
+    price_state.last_price_update = env.block.time.seconds();
+    price_state.xcp_profit = virtual_price;
+    price_state.xcp_profit_real = virtual_price;
+    price_state.xcp_profit_base = Some(virtual_price);
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error;
@@ -485,5 +583,248 @@ mod tests {
             &params,
         );
         assert_eq!(dec_to_f64(fee_rate), 0.002205);
+    }
+    struct DamagedPool {
+        oracle_price: &'static str,
+        last_price: &'static str,
+        price_scale: &'static str,
+        last_price_update: u64,
+        xcp_profit: &'static str,
+        xcp_profit_real: &'static str,
+        future_time: u64,
+        xs: [&'static str; 2],
+        total_lp: &'static str,
+    }
+
+    /// LUNA/arbLUNA on Terra at height 24108660 (2026-12-08 18:24 UTC), after the incident
+    const LUNA_ARBLUNA: DamagedPool = DamagedPool {
+        oracle_price: "19.240375588168783059",
+        last_price: "2.743734995166809004",
+        price_scale: "640.269626863860195233",
+        last_price_update: 1796752476,
+        xcp_profit: "1.010049687640053959",
+        xcp_profit_real: "1.146080128281279215",
+        future_time: 1755772208,
+        xs: ["81848.20715", "44339.836522"],
+        total_lp: "90435.617878",
+    };
+
+    /// ampLUNA/arbLUNA on Terra at height 24108660 (2026-12-08 18:24 UTC), after the incident
+    const AMPLUNA_ARBLUNA: DamagedPool = DamagedPool {
+        oracle_price: "155.850217705051974569",
+        last_price: "1.11607065218804451",
+        price_scale: "298.486916097910145885",
+        last_price_update: 1796749903,
+        xcp_profit: "1.002494016827273544",
+        xcp_profit_real: "1.532197474792121309",
+        future_time: 1766416554,
+        xs: ["169030.931935", "225565.609676"],
+        total_lp: "222249.419281",
+    };
+
+    fn load(pool: &DamagedPool) -> (Config, Vec<Decimal256>, Decimal256, Env) {
+        use crate::state::{AmpGamma, PoolState};
+        use astroport::asset::{native_asset_info, token_asset_info, PairInfo};
+        use astroport::factory::PairType;
+        use cosmwasm_std::testing::mock_env;
+        use cosmwasm_std::Timestamp;
+
+        let dec = |val: &str| Decimal256::from_str(val).unwrap();
+        let config = Config {
+            pair_info: PairInfo {
+                asset_infos: vec![
+                    native_asset_info("uluna".to_string()),
+                    token_asset_info(Addr::unchecked("arbluna")),
+                ],
+                contract_addr: Addr::unchecked("pair"),
+                liquidity_token: Addr::unchecked("lp"),
+                pair_type: PairType::Custom("concentrated".to_string()),
+            },
+            factory_addr: Addr::unchecked("factory"),
+            block_time_last: 0,
+            cumulative_prices: vec![],
+            pool_params: PoolParams {
+                mid_fee: f64_to_dec(0.0003),
+                out_fee: f64_to_dec(0.0045),
+                fee_gamma: f64_to_dec(0.3),
+                repeg_profit_threshold: f64_to_dec(0.00000001),
+                min_price_scale_delta: f64_to_dec(0.0000055),
+                ma_half_time: 600,
+                repeg_profit_floor: f64_to_dec(0.25),
+            },
+            pool_state: PoolState {
+                initial: AmpGamma::default(),
+                future: AmpGamma {
+                    amp: f64_to_dec(500f64),
+                    gamma: f64_to_dec(0.01),
+                },
+                future_time: pool.future_time,
+                initial_time: 0,
+                price_state: PriceState {
+                    oracle_price: dec(pool.oracle_price),
+                    last_price: dec(pool.last_price),
+                    price_scale: dec(pool.price_scale),
+                    last_price_update: pool.last_price_update,
+                    xcp_profit: dec(pool.xcp_profit),
+                    xcp_profit_real: dec(pool.xcp_profit_real),
+                    xcp_profit_base: None,
+                },
+            },
+            owner: None,
+            track_asset_balances: false,
+        };
+        let mut env = mock_env();
+        env.block.time = Timestamp::from_seconds(1796754250);
+
+        (
+            config,
+            vec![dec(pool.xs[0]), dec(pool.xs[1])],
+            dec(pool.total_lp),
+            env,
+        )
+    }
+
+    fn swap_and_update(
+        config: &mut Config,
+        xs: &mut [Decimal256],
+        total_lp: Decimal256,
+        env: &Env,
+        offer_ind: usize,
+        offer: Decimal256,
+    ) -> Decimal256 {
+        let ask_ind = 1 - offer_ind;
+        let swap = compute_swap(xs, offer, ask_ind, config, env, f64_to_dec(0.333)).unwrap();
+        xs[offer_ind] += offer;
+        xs[ask_ind] -= swap.dy + swap.maker_fee;
+        let last_price = swap.calc_last_prices(offer, offer_ind);
+        let ixs = [xs[0], xs[1] * config.pool_state.price_state.price_scale];
+        config
+            .pool_state
+            .update_price(&config.pool_params, env, total_lp, &ixs, last_price)
+            .unwrap();
+        swap.dy
+    }
+
+    /// Every 30 seconds: a value-neutral round trip of 0.5% of the LUNA side, and an arbitrage
+    /// trade of 0.2% of the pool towards the market price whenever spot is off by more than 0.5%.
+    fn trade(
+        config: &mut Config,
+        xs: &mut [Decimal256],
+        total_lp: Decimal256,
+        env: &mut Env,
+        market_price: f64,
+        rounds: usize,
+    ) {
+        for _ in 0..rounds {
+            env.block.time = env.block.time.plus_seconds(30);
+            let size = xs[0] * f64_to_dec::<Decimal256>(0.005);
+            let got = swap_and_update(config, xs, total_lp, env, 0, size);
+            swap_and_update(config, xs, total_lp, env, 1, got);
+
+            let spot = dec_to_f64(calc_last_prices(xs, config, env).unwrap());
+            if spot < market_price * 0.995 {
+                let size = xs[0] * f64_to_dec::<Decimal256>(0.002);
+                swap_and_update(config, xs, total_lp, env, 0, size);
+            } else if spot > market_price * 1.005 {
+                let size = xs[1] * f64_to_dec::<Decimal256>(0.002);
+                swap_and_update(config, xs, total_lp, env, 1, size);
+            }
+        }
+    }
+
+    /// About 12.5 hours of trading, 30 seconds apart
+    const ROUNDS: usize = 1500;
+
+    fn check_reset(pool: &DamagedPool, market_price: f64, reachable: bool) {
+        let (mut config, mut xs, total_lp, mut env) = load(pool);
+        let market: Decimal256 = f64_to_dec(market_price);
+
+        reset_price_state(&mut config, &env, &xs, total_lp, market).unwrap();
+
+        let ps = config.pool_state.price_state.clone();
+        let spot = calc_last_prices(&xs, &config, &env).unwrap();
+        if reachable {
+            assert!(
+                (dec_to_f64(spot) / market_price - 1.0).abs() < 1e-6,
+                "spot {spot} after the reset, market {market_price}"
+            );
+        } else {
+            // The peak of the spot price curve: a little short of the market price
+            let spot_at = |scale: Decimal256| {
+                let mut probe = config.clone();
+                probe.pool_state.price_state.price_scale = scale;
+                calc_last_prices(&xs, &probe, &env).unwrap()
+            };
+            let nudge = f64_to_dec::<Decimal256>(1.001);
+            assert!(spot_at(ps.price_scale * nudge) <= spot);
+            assert!(spot_at(ps.price_scale / nudge) <= spot);
+            let short = 1.0 - dec_to_f64(spot) / market_price;
+            assert!(
+                short > 0.0 && short < 0.03,
+                "spot {spot}, market {market_price}"
+            );
+        }
+        assert_eq!(ps.oracle_price, market);
+        assert_eq!(ps.last_price, market);
+        assert_eq!(ps.last_price_update, env.block.time.seconds());
+        assert_eq!(ps.xcp_profit, ps.xcp_profit_real);
+        assert_eq!(ps.xcp_profit_base, Some(ps.xcp_profit_real));
+        // The pool lost value, so its virtual price is below the baseline of 1. Without the
+        // re-base, the repeg gate would stay shut.
+        assert!(ps.xcp_profit_real < Decimal256::one());
+
+        // Control: the same trades without the re-base never move price scale
+        let mut frozen = config.clone();
+        frozen.pool_state.price_state.xcp_profit_base = None;
+        let (mut frozen_xs, mut frozen_env) = (xs.clone(), env.clone());
+        trade(
+            &mut frozen,
+            &mut frozen_xs,
+            total_lp,
+            &mut frozen_env,
+            market_price,
+            ROUNDS,
+        );
+        assert_eq!(frozen.pool_state.price_state.price_scale, ps.price_scale);
+
+        // With the re-base the pool keeps trading, earns fees and repegs towards the market
+        trade(
+            &mut config,
+            &mut xs,
+            total_lp,
+            &mut env,
+            market_price,
+            ROUNDS,
+        );
+        let after = &config.pool_state.price_state;
+        assert!(after.xcp_profit_real >= ps.xcp_profit_real);
+        let gap = |scale: Decimal256| (dec_to_f64(scale) / market_price - 1.0).abs();
+        assert!(
+            gap(after.price_scale) < gap(ps.price_scale),
+            "price scale {} did not move towards the market from {}",
+            after.price_scale,
+            ps.price_scale
+        );
+    }
+
+    #[test]
+    fn reset_luna_arbluna() {
+        // Price before the incident (out of reach for the current balances), and the pool's
+        // last trade price when the state was taken
+        check_reset(&LUNA_ARBLUNA, 3.10, false);
+        check_reset(&LUNA_ARBLUNA, 2.7437, true);
+    }
+
+    #[test]
+    fn reset_ampluna_arbluna() {
+        check_reset(&AMPLUNA_ARBLUNA, 1.27, false);
+        check_reset(&AMPLUNA_ARBLUNA, 1.1161, true);
+    }
+
+    #[test]
+    fn reset_rejects_an_empty_pool() {
+        let (mut config, _, total_lp, env) = load(&LUNA_ARBLUNA);
+        let xs = vec![Decimal256::zero(), Decimal256::zero()];
+        reset_price_state(&mut config, &env, &xs, total_lp, f64_to_dec(3.1)).unwrap_err();
     }
 }

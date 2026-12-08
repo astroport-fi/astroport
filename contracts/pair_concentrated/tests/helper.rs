@@ -22,7 +22,7 @@ use astroport::pair::{
 use astroport::pair_concentrated::{
     ConcentratedPoolParams, ConcentratedPoolUpdateParams, QueryMsg,
 };
-use astroport_pair_concentrated::contract::{execute, instantiate, reply};
+use astroport_pair_concentrated::contract::{execute, instantiate, migrate, reply};
 use astroport_pair_concentrated::queries::query;
 use astroport_pair_concentrated::state::Config;
 use cosmwasm_schema::cw_serde;
@@ -98,7 +98,11 @@ fn token_contract() -> Box<dyn Contract<Empty>> {
 }
 
 fn pair_contract() -> Box<dyn Contract<Empty>> {
-    Box::new(ContractWrapper::new_with_empty(execute, instantiate, query).with_reply_empty(reply))
+    Box::new(
+        ContractWrapper::new_with_empty(execute, instantiate, query)
+            .with_reply_empty(reply)
+            .with_migrate_empty(migrate),
+    )
 }
 
 fn coin_registry_contract() -> Box<dyn Contract<Empty>> {

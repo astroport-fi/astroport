@@ -2131,3 +2131,116 @@ fn near_proportional_provide_cannot_plant_a_price() {
 
     assert!(price_updates > 0, "no provide updated the price");
 }
+
+#[test]
+fn migrate_can_reset_the_price_state() {
+    use astroport::pair_concentrated::MigrateMsg;
+
+    let owner = Addr::unchecked("owner");
+    let test_coins = vec![TestCoin::native("uluna"), TestCoin::cw20("arbLUNA")];
+    let params = ConcentratedPoolParams {
+        amp: f64_to_dec(500f64),
+        gamma: f64_to_dec(0.01),
+        mid_fee: f64_to_dec(0.0003),
+        out_fee: f64_to_dec(0.0045),
+        fee_gamma: f64_to_dec(0.3),
+        repeg_profit_threshold: f64_to_dec(0.00000001),
+        min_price_scale_delta: f64_to_dec(0.0000055),
+        price_scale: f64_to_dec(3.1),
+        ma_half_time: 600,
+        track_asset_balances: None,
+    };
+    let mut helper = Helper::new(&owner, test_coins.clone(), params).unwrap();
+    let luna = helper.assets[&test_coins[0]].clone();
+    let arb = helper.assets[&test_coins[1]].clone();
+    helper
+        .provide_liquidity(
+            &owner,
+            &[
+                luna.with_balance(310_000_000000u128),
+                arb.with_balance(100_000_000000u128),
+            ],
+        )
+        .unwrap();
+    helper.app.next_block(600);
+
+    let pair_code_id = helper
+        .app
+        .wrap()
+        .query_wasm_contract_info(&helper.pair_addr)
+        .unwrap()
+        .code_id;
+    let before = helper.query_config().unwrap().pool_state.price_state;
+
+    // A plain migration leaves the price state alone
+    helper
+        .app
+        .migrate_contract(
+            owner.clone(),
+            helper.pair_addr.clone(),
+            &MigrateMsg::default(),
+            pair_code_id,
+        )
+        .unwrap();
+    assert_eq!(
+        helper.query_config().unwrap().pool_state.price_state,
+        before
+    );
+
+    // A migration with a market price resets it
+    let res = helper
+        .app
+        .migrate_contract(
+            owner.clone(),
+            helper.pair_addr.clone(),
+            &MigrateMsg {
+                reset_price: Some(f64_to_dec(3.05)),
+            },
+            pair_code_id,
+        )
+        .unwrap();
+    assert!(res
+        .events
+        .iter()
+        .flat_map(|e| &e.attributes)
+        .any(|a| a.key == "action" && a.value == "reset_price_state"));
+
+    let after = helper.query_config().unwrap().pool_state.price_state;
+    assert_eq!(after.oracle_price, f64_to_dec::<Decimal256>(3.05));
+    assert_eq!(after.last_price, f64_to_dec::<Decimal256>(3.05));
+    assert_eq!(after.xcp_profit, after.xcp_profit_real);
+    assert_eq!(after.xcp_profit_base, Some(after.xcp_profit_real));
+    let spot = 1_000000f64
+        / helper
+            .simulate_swap(&luna.with_balance(1_000000u128), None)
+            .unwrap()
+            .return_amount
+            .u128() as f64;
+    assert!((spot / 3.05 - 1.0).abs() < 0.01, "spot {spot}");
+
+    // The pool keeps trading normally afterwards
+    let user = Addr::unchecked("user");
+    for i in 0..10 {
+        helper.app.next_block(30);
+        let offer = if i % 2 == 0 {
+            luna.with_balance(1000_000000u128)
+        } else {
+            arb.with_balance(320_000000u128)
+        };
+        helper.give_me_money(&[offer.clone()], &user);
+        helper.swap(&user, &offer, Some(f64_to_dec(0.02))).unwrap();
+    }
+
+    // Migrating a broken input is refused rather than writing a bad state
+    helper
+        .app
+        .migrate_contract(
+            owner,
+            helper.pair_addr.clone(),
+            &MigrateMsg {
+                reset_price: Some(Decimal::zero()),
+            },
+            pair_code_id,
+        )
+        .unwrap_err();
+}

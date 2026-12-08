@@ -221,6 +221,10 @@ pub struct PriceState {
     pub xcp_profit: Decimal256,
     /// Profits due to fees inclusive of realized losses from rebalancing
     pub xcp_profit_real: Decimal256,
+    /// Virtual price the profit figures are measured from. None means 1, the virtual price at the
+    /// first provide. Set when the price state is reset after a loss, so repegging keeps working.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xcp_profit_base: Option<Decimal256>,
 }
 
 /// Internal structure which stores the pool's state.
@@ -422,15 +426,14 @@ impl PoolState {
             .max(norm * Decimal256::from_ratio(1u8, 10u8));
 
         // Profit which must stay in the pool after repegging
-        let profit_floor = xcp_profit.saturating_sub(Decimal256::one())
+        let profit_base = price_state.xcp_profit_base.unwrap_or_else(Decimal256::one);
+        let profit_floor = xcp_profit.saturating_sub(profit_base)
             * Decimal256::from(pool_params.repeg_profit_floor);
 
         // norm is zero when oracle price equals price scale i.e. there is nowhere to move
         if !norm.is_zero()
             && norm >= scale_delta
-            && price_state
-                .xcp_profit_real
-                .saturating_sub(Decimal256::one())
+            && price_state.xcp_profit_real.saturating_sub(profit_base)
                 > profit_floor + Decimal256::from(pool_params.repeg_profit_threshold)
         {
             let numerator = price_state.price_scale * (norm - scale_delta)
@@ -446,7 +449,7 @@ impl PoolState {
             let new_xcp = get_xcp(new_d, price_scale_new);
             let new_xcp_profit_real = new_xcp / total_lp;
 
-            if new_xcp_profit_real > Decimal256::one() + profit_floor {
+            if new_xcp_profit_real > profit_base + profit_floor {
                 price_state.price_scale = price_scale_new;
                 price_state.xcp_profit_real = new_xcp_profit_real;
             };
@@ -919,6 +922,7 @@ mod test {
                 last_price_update: env.block.time.seconds(),
                 xcp_profit: Decimal256::one(),
                 xcp_profit_real: Decimal256::one(),
+                xcp_profit_base: None,
             },
         };
 
@@ -1109,6 +1113,7 @@ mod test {
                 last_price_update: 0,
                 xcp_profit: Decimal256::from_str(xcp_profit).unwrap(),
                 xcp_profit_real,
+                xcp_profit_base: None,
             },
         };
 

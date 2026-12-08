@@ -151,4 +151,10 @@ pub enum QueryMsg {
 }
 
 #[cw_serde]
-pub struct MigrateMsg {}
+#[derive(Default)]
+pub struct MigrateMsg {
+    /// Resets the price state of a pool whose oracle and price scale were manipulated.
+    /// The value is the pool's market price: how many units of the first asset one unit of the
+    /// second is worth.
+    pub reset_price: Option<Decimal>,
+}

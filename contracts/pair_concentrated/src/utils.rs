@@ -911,6 +911,23 @@ mod tests {
         }
     }
 
+    /// Proposals send raw JSON: `{}` for a plain migration, and a reset without a tolerance.
+    /// Both must parse, with the missing fields as None.
+    #[test]
+    fn migrate_msg_parses_with_fields_omitted() {
+        use astroport::pair_concentrated::MigrateMsg;
+        use cosmwasm_std::{from_json, Decimal};
+
+        let plain: MigrateMsg = from_json(br#"{}"#).unwrap();
+        assert_eq!(plain, MigrateMsg::default());
+
+        let reset: MigrateMsg = from_json(br#"{"reset_price":"3.1"}"#).unwrap();
+        assert_eq!(reset.reset_price, Some(Decimal::from_str("3.1").unwrap()));
+        assert_eq!(reset.reset_tolerance, None);
+
+        from_json::<MigrateMsg>(br#"{"reset_prise":"3.1"}"#).unwrap_err();
+    }
+
     /// An exact tolerance turns the peak fallback into an error rather than a near miss.
     #[test]
     fn reset_with_zero_tolerance_rejects_an_unreachable_market() {

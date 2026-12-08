@@ -1,6 +1,6 @@
 use astroport::cosmwasm_ext::{AbsDiff, DecimalToInteger, IntegerToDecimal};
 use astroport_pcl_common::utils::{
-    assert_slippage_tolerance, calc_last_prices, calc_provide_fee, check_assets,
+    assert_slippage_tolerance, calc_last_prices, calc_provide_fee, calc_spot_price, check_assets,
     check_pair_registered,
 };
 use astroport_pcl_common::{calc_d, get_xcp};
@@ -251,7 +251,7 @@ pub(crate) fn calculate_shares(
             .zip(deposits.iter())
             .map(|(pool, deposit)| pool.amount + *deposit)
             .collect_vec();
-        let last_price = calc_last_prices(&xs, config, env)?;
+        let last_price = calc_spot_price(&xs, config, env)?;
         config.pool_state.update_price(
             &config.pool_params,
             env,

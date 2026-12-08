@@ -207,5 +207,17 @@ pub enum QueryMsg {
     DownloadLogo {},
 }
 
+/// Moves the staked ASTRO from the denom bridged from Neutron to the Terra native one.
 #[cw_serde]
-pub struct MigrateMsg {}
+pub struct MigrateMsg {
+    /// The ASTRO denom staked from now on
+    pub astro_denom: String,
+    /// Contract that converts the current ASTRO denom into `astro_denom`, one to one
+    pub converter: String,
+}
+
+/// The one message of the converter that the migration uses
+#[cw_serde]
+pub enum ConverterExecuteMsg {
+    Convert { receiver: Option<String> },
+}

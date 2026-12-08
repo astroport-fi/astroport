@@ -1,0 +1,66 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "InstantiateMsg",
+  "type": "object",
+  "required": [
+    "incentives",
+    "min_lp_staked",
+    "owner",
+    "pools",
+    "reward_denom"
+  ],
+  "properties": {
+    "incentives": {
+      "type": "string"
+    },
+    "min_lp_staked": {
+      "description": "Share of a pool's LP supply that must be staked in Incentives before its rewards are scheduled, so a lone staker of a few units can't take a whole schedule. At most 1.",
+      "allOf": [
+        {
+          "$ref": "#/definitions/Decimal"
+        }
+      ]
+    },
+    "owner": {
+      "description": "Address allowed to change the pools and the Incentives contract",
+      "type": "string"
+    },
+    "pools": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/PoolWeight"
+      }
+    },
+    "reward_denom": {
+      "description": "The native denom distributed, e.g. `uluna`",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "Decimal": {
+      "description": "A fixed-point decimal value with 18 fractional digits, i.e. Decimal(1_000_000_000_000_000_000) == 1.0\n\nThe greatest possible value that can be represented is 340282366920938463463.374607431768211455 (which is (2^128 - 1) / 10^18)",
+      "type": "string"
+    },
+    "PoolWeight": {
+      "description": "A pool and its part of every distribution: `weight` over the sum of all weights.",
+      "type": "object",
+      "required": [
+        "lp_token",
+        "weight"
+      ],
+      "properties": {
+        "lp_token": {
+          "description": "The pool's LP token as Incentives knows it: a CW20 address or a tokenfactory denom",
+          "type": "string"
+        },
+        "weight": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

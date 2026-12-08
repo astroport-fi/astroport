@@ -121,6 +121,8 @@ impl Module for MockStargate {
                 // TODO: Implement this if needed
                 Ok(AppResponse::default())
             }
+            // the mock bank lets anyone mint, so the admin isn't tracked
+            "/osmosis.tokenfactory.v1beta1.MsgChangeAdmin" => Ok(AppResponse::default()),
             _ => Err(anyhow::anyhow!(
                 "Unexpected exec msg {type_url} from {sender:?}",
             )),

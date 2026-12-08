@@ -68,3 +68,8 @@ pub const CLAIM_FOR: Map<&Addr, ()> = Map::new("claim_for");
 /// Pool rewards sent to Incentives, by reply id, so a failed schedule can go back to the pool
 pub const FORWARDS: Map<u64, (Addr, Coin)> = Map::new("forwards");
 pub const NEXT_FORWARD_ID: Item<u64> = Item::new("next_forward_id");
+
+/// Reply id of the ASTRO conversion started by the migration. Forward ids count up from zero.
+pub const CONVERSION_REPLY_ID: u64 = u64::MAX;
+/// The new ASTRO balance the contract must hold once the migration's conversion is done
+pub const CONVERSION_EXPECTED: Item<Uint128> = Item::new("conversion_expected");

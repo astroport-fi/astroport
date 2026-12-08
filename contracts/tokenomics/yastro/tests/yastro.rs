@@ -1124,20 +1124,235 @@ fn token_metadata_and_marketing() {
     assert!(minter.is_none());
 }
 
+const NEW_ASTRO: &str = "factory/satellite/astro";
+
+#[cw_serde]
+struct ConverterInit {
+    /// Units withheld from every conversion
+    short: Uint128,
+    /// Pay by staking the new ASTRO for itself in this yASTRO contract
+    stake_in: Option<String>,
+}
+
+/// Stands in for the converter: takes the old ASTRO and pays the new one from its balance
+fn mock_converter() -> Box<dyn Contract<Empty>> {
+    const INIT: Item<ConverterInit> = Item::new("init");
+    fn instantiate(
+        deps: DepsMut,
+        _: Env,
+        _: MessageInfo,
+        init: ConverterInit,
+    ) -> StdResult<Response> {
+        INIT.save(deps.storage, &init)?;
+        Ok(Response::new())
+    }
+    fn execute(
+        deps: DepsMut,
+        _: Env,
+        info: MessageInfo,
+        _: astroport_yastro::msg::ConverterExecuteMsg,
+    ) -> StdResult<Response> {
+        assert_eq!(info.funds.len(), 1);
+        assert_eq!(info.funds[0].denom, ASTRO);
+        let init = INIT.load(deps.storage)?;
+        let amount = coins((info.funds[0].amount - init.short).u128(), NEW_ASTRO);
+        Ok(Response::new().add_message(match init.stake_in {
+            Some(yastro) => cosmwasm_std::CosmosMsg::from(cosmwasm_std::WasmMsg::Execute {
+                contract_addr: yastro,
+                msg: to_json_binary(&ExecuteMsg::Stake { recipient: None })?,
+                funds: amount,
+            }),
+            None => cosmwasm_std::BankMsg::Send {
+                to_address: info.sender.to_string(),
+                amount,
+            }
+            .into(),
+        }))
+    }
+    fn query(_: Deps, _: Env, _: Empty) -> StdResult<Binary> {
+        to_json_binary(&())
+    }
+    Box::new(ContractWrapper::new_with_empty(execute, instantiate, query))
+}
+
+impl Suite {
+    fn converter(&mut self, short: u128) -> Addr {
+        self.converter_with(ConverterInit {
+            short: short.into(),
+            stake_in: None,
+        })
+    }
+
+    fn converter_with(&mut self, init: ConverterInit) -> Addr {
+        let code = self.app.store_code(mock_converter());
+        let converter = self
+            .app
+            .instantiate_contract(code, a("owner"), &init, &[], "conv", None)
+            .unwrap();
+        self.mint(&converter, 1_000_000, NEW_ASTRO);
+        converter
+    }
+
+    /// Puts the contract back at the version that is live, so it can be migrated
+    fn at_version(&mut self, version: &str) {
+        let yastro = self.yastro.clone();
+        cw2::set_contract_version(
+            self.app.contract_storage_mut(&yastro).as_mut(),
+            "astroport-yastro",
+            version,
+        )
+        .unwrap();
+    }
+
+    fn migrate(&mut self, astro_denom: &str, converter: &Addr) -> anyhow::Result<AppResponse> {
+        let (yastro, code) = (self.yastro.clone(), self.yastro_code);
+        self.app.migrate_contract(
+            a("owner"),
+            yastro,
+            &astroport_yastro::msg::MigrateMsg {
+                astro_denom: astro_denom.to_string(),
+                converter: converter.to_string(),
+            },
+            code,
+        )
+    }
+}
+
 #[test]
 fn migrate_refuses_unknown_versions() {
     let mut s = Suite::new();
-    let (yastro, code) = (s.yastro.clone(), s.yastro_code);
+    let converter = s.converter(0);
+    // the suite's contract is already at the current version
+    let e = s.migrate(NEW_ASTRO, &converter).unwrap_err();
+    assert_eq!(err(e), ContractError::MigrationError {});
+    s.at_version("0.9.0");
+    let e = s.migrate(NEW_ASTRO, &converter).unwrap_err();
+    assert_eq!(err(e), ContractError::MigrationError {});
+}
+
+#[test]
+fn migrate_moves_the_stake_to_the_new_astro_denom() {
+    let mut s = Suite::new();
+    let (alice, bob) = (a("alice"), a("bob"));
+    s.stake(&alice, 700);
+    s.stake(&bob, 300);
+    s.unstake(&bob, 100).unwrap();
+    let yastro = s.yastro.clone();
+    assert_eq!(s.bank(&yastro, ASTRO), 1_000);
+
+    s.at_version("1.0.0");
+    let converter = s.converter(0);
+    s.migrate(NEW_ASTRO, &converter).unwrap();
+
+    // staked and unbonding ASTRO are both held in the new denom now
+    assert_eq!(s.bank(&yastro, ASTRO), 0);
+    assert_eq!(s.bank(&yastro, NEW_ASTRO), 1_000);
+    assert_eq!(s.bank(&converter, ASTRO), 1_000);
+    assert_eq!(s.balance(&alice), 700);
+    assert_eq!(s.balance(&bob), 200);
+
+    // the unbonding started before the migration pays out in the new denom
+    let t = s.now() + WEEK;
+    s.at(t);
+    s.exec(&bob, &ExecuteMsg::Withdraw {}, &[]).unwrap();
+    assert_eq!(s.bank(&bob, NEW_ASTRO), 100);
+    assert_eq!(s.bank(&bob, ASTRO), 0);
+
+    // staking takes only the new denom
+    s.mint(&alice, 50, ASTRO);
+    s.mint(&alice, 50, NEW_ASTRO);
     let e = s
-        .app
-        .migrate_contract(
-            a("owner"),
-            yastro,
-            &astroport_yastro::msg::MigrateMsg {},
-            code,
+        .exec(
+            &alice,
+            &ExecuteMsg::Stake { recipient: None },
+            &coins(50, ASTRO),
         )
         .unwrap_err();
+    assert!(matches!(err(e), ContractError::Payment(_)));
+    s.exec(
+        &alice,
+        &ExecuteMsg::Stake { recipient: None },
+        &coins(50, NEW_ASTRO),
+    )
+    .unwrap();
+    assert_eq!(s.balance(&alice), 750);
+    assert_eq!(s.bank(&yastro, NEW_ASTRO), 950);
+
+    // and it can't be migrated again
+    let e = s.migrate(ASTRO, &converter).unwrap_err();
     assert_eq!(err(e), ContractError::MigrationError {});
+}
+
+#[test]
+fn migrate_reverts_unless_every_astro_is_converted() {
+    let mut s = Suite::new();
+    let alice = a("alice");
+    s.stake(&alice, 1_000);
+    let yastro = s.yastro.clone();
+    // new ASTRO already sitting in the contract doesn't cover for a shortfall
+    s.mint(&yastro, 5, NEW_ASTRO);
+    s.at_version("1.0.0");
+
+    let short = s.converter(1);
+    let e = s.migrate(NEW_ASTRO, &short).unwrap_err();
+    assert_eq!(
+        err(e),
+        ContractError::ConversionShortfall {
+            balance: 1_004u128.into(),
+            expected: 1_005u128.into()
+        }
+    );
+    assert_eq!(s.bank(&yastro, ASTRO), 1_000);
+
+    // A converter that pays in full but by staking for itself: the balance is right, and
+    // there are now 2000 yASTRO against 1005 ASTRO
+    let yastro_addr = yastro.to_string();
+    let staker = s.converter_with(ConverterInit {
+        short: Uint128::zero(),
+        stake_in: Some(yastro_addr),
+    });
+    let e = s.migrate(NEW_ASTRO, &staker).unwrap_err();
+    assert_eq!(
+        err(e),
+        ContractError::ConversionShortfall {
+            balance: 1_005u128.into(),
+            expected: 2_000u128.into()
+        }
+    );
+    assert_eq!(s.balance(&staker), 0);
+
+    // the same denom, or one that is or was a reward
+    let converter = s.converter(0);
+    let e = s.migrate(ASTRO, &converter).unwrap_err();
+    assert_eq!(err(e), ContractError::MigrationError {});
+    let e = s.migrate(USDC, &converter).unwrap_err();
+    assert_eq!(
+        err(e),
+        ContractError::StakedDenomAsReward {
+            denom: USDC.to_string()
+        }
+    );
+
+    s.migrate(NEW_ASTRO, &converter).unwrap();
+    assert_eq!(s.bank(&yastro, NEW_ASTRO), 1_005);
+}
+
+#[test]
+fn migrate_with_nothing_staked_only_switches_the_denom() {
+    let mut s = Suite::new();
+    s.at_version("1.0.0");
+    let converter = s.converter(0);
+    s.migrate(NEW_ASTRO, &converter).unwrap();
+
+    let alice = a("alice");
+    s.mint(&alice, 10, NEW_ASTRO);
+    s.exec(
+        &alice,
+        &ExecuteMsg::Stake { recipient: None },
+        &coins(10, NEW_ASTRO),
+    )
+    .unwrap();
+    assert_eq!(s.balance(&alice), 10);
 }
 
 #[test]

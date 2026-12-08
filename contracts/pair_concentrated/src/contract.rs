@@ -32,9 +32,9 @@ use crate::state::{
 };
 use crate::utils::{
     accumulate_prices, assert_max_spread, assert_slippage_tolerance, before_swap_check,
-    calc_last_prices, calc_provide_fee, check_asset_infos, check_assets, check_cw20_in_pool,
-    check_pair_registered, compute_swap, get_share_in_assets, mint_liquidity_token_message,
-    query_pools, reset_price_state,
+    calc_last_prices, calc_provide_fee, calc_spot_price, check_asset_infos, check_assets,
+    check_cw20_in_pool, check_pair_registered, compute_swap, get_share_in_assets,
+    mint_liquidity_token_message, query_pools, reset_price_state,
 };
 
 /// Contract name that is used for migration.
@@ -551,7 +551,7 @@ pub fn provide_liquidity(
             .zip(deposits.iter())
             .map(|(pool, deposit)| pool.amount + *deposit)
             .collect_vec();
-        let last_price = calc_last_prices(&xs, &config, &env)?;
+        let last_price = calc_spot_price(&xs, &config, &env)?;
         config.pool_state.update_price(
             &config.pool_params,
             &env,
@@ -807,7 +807,10 @@ fn swap(
     if (swap_result.dy + swap_result.maker_fee) >= MIN_TRADE_SIZE
         && offer_asset_dec.amount >= MIN_TRADE_SIZE
     {
-        let last_price = swap_result.calc_last_prices(offer_asset_dec.amount, offer_ind);
+        // Record the pool's spot price after the swap, as Curve does. The trade's average
+        // price is not the pool's price: a same-block round trip leaves the pool unchanged
+        // but would plant the return leg's price.
+        let last_price = calc_spot_price(&xs, &config, &env)?;
 
         // The baseline is taken only when the price update follows, which closes the window
         config

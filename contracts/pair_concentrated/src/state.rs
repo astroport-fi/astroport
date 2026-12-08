@@ -221,6 +221,8 @@ pub struct PriceState {
     pub xcp_profit: Decimal256,
     /// Profits due to fees inclusive of realized losses from rebalancing
     pub xcp_profit_real: Decimal256,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xcp_profit_base: Option<Decimal256>,
 }
 
 /// Internal structure which stores the pool's state.
@@ -386,8 +388,11 @@ impl PoolState {
                 pool_params.ma_half_time,
             );
             let alpha = half_float_pow(arg)?;
-            price_state.oracle_price = price_state.last_price * (Decimal256::one() - alpha)
-                + price_state.oracle_price * alpha;
+            let capped_last_price = price_state
+                .last_price
+                .min(price_state.price_scale * Decimal256::from_ratio(2u8, 1u8));
+            price_state.oracle_price =
+                capped_last_price * (Decimal256::one() - alpha) + price_state.oracle_price * alpha;
             price_state.last_price_update = block_time;
         }
         price_state.last_price = cur_price;
@@ -417,15 +422,14 @@ impl PoolState {
             .max(norm * Decimal256::from_ratio(1u8, 10u8));
 
         // Profit which must stay in the pool after repegging
-        let profit_floor = xcp_profit.saturating_sub(Decimal256::one())
+        let profit_base = price_state.xcp_profit_base.unwrap_or_else(Decimal256::one);
+        let profit_floor = xcp_profit.saturating_sub(profit_base)
             * Decimal256::from(pool_params.repeg_profit_floor);
 
         // norm is zero when oracle price equals price scale i.e. there is nowhere to move
         if !norm.is_zero()
             && norm >= scale_delta
-            && price_state
-                .xcp_profit_real
-                .saturating_sub(Decimal256::one())
+            && price_state.xcp_profit_real.saturating_sub(profit_base)
                 > profit_floor + Decimal256::from(pool_params.repeg_profit_threshold)
         {
             let numerator = price_state.price_scale * (norm - scale_delta)
@@ -441,7 +445,7 @@ impl PoolState {
             let new_xcp = get_xcp(new_d, price_scale_new);
             let new_xcp_profit_real = new_xcp / total_lp;
 
-            if new_xcp_profit_real > Decimal256::one() + profit_floor {
+            if new_xcp_profit_real > profit_base + profit_floor {
                 price_state.price_scale = price_scale_new;
                 price_state.xcp_profit_real = new_xcp_profit_real;
             };
@@ -914,6 +918,7 @@ mod test {
                 last_price_update: env.block.time.seconds(),
                 xcp_profit: Decimal256::one(),
                 xcp_profit_real: Decimal256::one(),
+                xcp_profit_base: None,
             },
         };
 
@@ -1104,6 +1109,7 @@ mod test {
                 last_price_update: 0,
                 xcp_profit: Decimal256::from_str(xcp_profit).unwrap(),
                 xcp_profit_real,
+                xcp_profit_base: None,
             },
         };
 
@@ -1323,5 +1329,56 @@ mod test {
             .update_price(&pool_params, &env, total_lp, &xs, price)
             .unwrap();
         assert_eq!(pool_state.price_state.price_scale, price);
+    }
+    #[test]
+    fn oracle_input_is_capped_at_twice_price_scale() {
+        let mut env = mock_env();
+        env.block.time = Timestamp::from_seconds(0);
+
+        let pool_params = PoolParams {
+            mid_fee: f64_to_dec(0.0026),
+            out_fee: f64_to_dec(0.0045),
+            fee_gamma: f64_to_dec(0.00023),
+            repeg_profit_threshold: f64_to_dec(0.000002),
+            min_price_scale_delta: f64_to_dec(0.000146),
+            ma_half_time: 600,
+            ..Default::default()
+        };
+        let mut pool_state = PoolState {
+            initial: AmpGamma::default(),
+            future: AmpGamma {
+                amp: f64_to_dec(40f64),
+                gamma: f64_to_dec(0.000145),
+            },
+            future_time: 0,
+            initial_time: 0,
+            price_state: PriceState {
+                oracle_price: f64_to_dec256(2f64),
+                last_price: f64_to_dec256(1_000_000f64),
+                price_scale: f64_to_dec256(2f64),
+                last_price_update: 0,
+                ..Default::default()
+            },
+        };
+
+        // One half-time later the oracle moves halfway towards its (capped) input
+        to_future(&mut env, 600);
+        let xs = to_internal_repr(
+            &[f64_to_dec256(1000f64), f64_to_dec256(500f64)],
+            pool_state.price_state.price_scale,
+        );
+        pool_state
+            .update_price(
+                &pool_params,
+                &env,
+                f64_to_dec256(1000f64),
+                &xs,
+                f64_to_dec256(2f64),
+            )
+            .unwrap();
+
+        // Input capped at 2 x 2 = 4, so the oracle is 0.5 * 4 + 0.5 * 2 = 3
+        assert_eq!(pool_state.price_state.oracle_price, f64_to_dec256(3f64));
+        assert_eq!(pool_state.price_state.price_scale, f64_to_dec256(2f64));
     }
 }

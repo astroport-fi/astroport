@@ -2036,3 +2036,289 @@ fn update_messages_without_new_field_are_accepted() {
         })
     ));
 }
+
+#[test]
+fn near_proportional_provide_cannot_plant_a_price() {
+    // LUNA/arbLUNA on Terra one block before the 2026-12-08 incident (height 24106081)
+    let owner = Addr::unchecked("owner");
+    let test_coins = vec![TestCoin::native("uluna"), TestCoin::cw20("arbLUNA")];
+    let params = ConcentratedPoolParams {
+        amp: f64_to_dec(500f64),
+        gamma: f64_to_dec(0.01),
+        mid_fee: f64_to_dec(0.0003),
+        out_fee: f64_to_dec(0.0045),
+        fee_gamma: f64_to_dec(0.3),
+        repeg_profit_threshold: f64_to_dec(0.00000001),
+        min_price_scale_delta: f64_to_dec(0.0000055),
+        price_scale: "2.376101292324923618".parse().unwrap(),
+        ma_half_time: 600,
+        track_asset_balances: None,
+    };
+    let mut helper = Helper::new(&owner, test_coins.clone(), params).unwrap();
+    let luna = &helper.assets[&test_coins[0]].clone();
+    let arb = &helper.assets[&test_coins[1]].clone();
+    helper
+        .provide_liquidity(
+            &owner,
+            &[
+                luna.with_balance(331222_853205u128),
+                arb.with_balance(64209_812587u128),
+            ],
+        )
+        .unwrap();
+
+    let user = Addr::unchecked("user");
+    let deposit_luna = 25000_000000u128;
+    let mut deposit_arb = deposit_luna * 64209_812587u128 / 331222_853205u128;
+    let mut price_updates = 0;
+    for _ in 0..30 {
+        let pool = helper.query_pool().unwrap();
+        let (x1, total_share) = (pool.assets[1].amount.u128(), pool.total_share.u128());
+        let probe = 100_000000u128;
+        let spot_before = probe as f64
+            / helper
+                .simulate_swap(&luna.with_balance(probe), None)
+                .unwrap()
+                .return_amount
+                .u128() as f64;
+        let last_price_before = helper
+            .query_config()
+            .unwrap()
+            .pool_state
+            .price_state
+            .last_price;
+
+        helper.give_me_money(
+            &[
+                luna.with_balance(deposit_luna),
+                arb.with_balance(deposit_arb),
+            ],
+            &user,
+        );
+        helper
+            .provide_liquidity(
+                &user,
+                &[
+                    luna.with_balance(deposit_luna),
+                    arb.with_balance(deposit_arb),
+                ],
+            )
+            .unwrap();
+
+        let last_price = helper
+            .query_config()
+            .unwrap()
+            .pool_state
+            .price_state
+            .last_price;
+        if last_price != last_price_before {
+            price_updates += 1;
+            let deviation = dec_to_f64(last_price) / spot_before - 1.0;
+            assert!(
+                deviation.abs() < 0.02,
+                "provide recorded {last_price} as last price, spot before was {spot_before}"
+            );
+        }
+
+        let share = helper.token_balance(&helper.lp_token, &user);
+        let balanced_arb = (x1 + deposit_arb) * share / (total_share + share);
+        deposit_arb = balanced_arb + 50;
+        helper.withdraw_liquidity(&user, share, vec![]).unwrap();
+    }
+
+    assert!(price_updates > 0, "no provide updated the price");
+}
+
+#[test]
+fn migrate_can_reset_the_price_state() {
+    use astroport::pair_concentrated::MigrateMsg;
+
+    let owner = Addr::unchecked("owner");
+    let test_coins = vec![TestCoin::native("uluna"), TestCoin::cw20("arbLUNA")];
+    let params = ConcentratedPoolParams {
+        amp: f64_to_dec(500f64),
+        gamma: f64_to_dec(0.01),
+        mid_fee: f64_to_dec(0.0003),
+        out_fee: f64_to_dec(0.0045),
+        fee_gamma: f64_to_dec(0.3),
+        repeg_profit_threshold: f64_to_dec(0.00000001),
+        min_price_scale_delta: f64_to_dec(0.0000055),
+        price_scale: f64_to_dec(3.1),
+        ma_half_time: 600,
+        track_asset_balances: None,
+    };
+    let mut helper = Helper::new(&owner, test_coins.clone(), params).unwrap();
+    let luna = helper.assets[&test_coins[0]].clone();
+    let arb = helper.assets[&test_coins[1]].clone();
+    helper
+        .provide_liquidity(
+            &owner,
+            &[
+                luna.with_balance(310_000_000000u128),
+                arb.with_balance(100_000_000000u128),
+            ],
+        )
+        .unwrap();
+    helper.app.next_block(600);
+
+    let pair_code_id = helper
+        .app
+        .wrap()
+        .query_wasm_contract_info(&helper.pair_addr)
+        .unwrap()
+        .code_id;
+    let before = helper.query_config().unwrap().pool_state.price_state;
+
+    helper
+        .app
+        .migrate_contract(
+            owner.clone(),
+            helper.pair_addr.clone(),
+            &MigrateMsg::default(),
+            pair_code_id,
+        )
+        .unwrap();
+    assert_eq!(
+        helper.query_config().unwrap().pool_state.price_state,
+        before
+    );
+
+    helper.app.next_block(3600);
+    let twap_before = helper.query_prices().unwrap().cumulative_prices;
+    let res = helper
+        .app
+        .migrate_contract(
+            owner.clone(),
+            helper.pair_addr.clone(),
+            &MigrateMsg {
+                reset_price: Some(f64_to_dec(3.05)),
+                reset_tolerance: None,
+            },
+            pair_code_id,
+        )
+        .unwrap();
+    assert!(res
+        .events
+        .iter()
+        .flat_map(|e| &e.attributes)
+        .any(|a| a.key == "action" && a.value == "reset_price_state"));
+
+    assert_eq!(
+        helper.query_prices().unwrap().cumulative_prices,
+        twap_before
+    );
+
+    let after = helper.query_config().unwrap().pool_state.price_state;
+    assert_eq!(after.oracle_price, f64_to_dec::<Decimal256>(3.05));
+    assert_eq!(after.last_price, f64_to_dec::<Decimal256>(3.05));
+    assert_eq!(after.xcp_profit, after.xcp_profit_real);
+    assert_eq!(after.xcp_profit_base, Some(after.xcp_profit_real));
+    let spot = 1_000000f64
+        / helper
+            .simulate_swap(&luna.with_balance(1_000000u128), None)
+            .unwrap()
+            .return_amount
+            .u128() as f64;
+    assert!((spot / 3.05 - 1.0).abs() < 0.01, "spot {spot}");
+
+    let user = Addr::unchecked("user");
+    for i in 0..10 {
+        helper.app.next_block(30);
+        let offer = if i % 2 == 0 {
+            luna.with_balance(1000_000000u128)
+        } else {
+            arb.with_balance(320_000000u128)
+        };
+        helper.give_me_money(&[offer.clone()], &user);
+        helper.swap(&user, &offer, Some(f64_to_dec(0.02))).unwrap();
+    }
+
+    helper
+        .app
+        .migrate_contract(
+            owner,
+            helper.pair_addr.clone(),
+            &MigrateMsg {
+                reset_price: Some(Decimal::zero()),
+                reset_tolerance: None,
+            },
+            pair_code_id,
+        )
+        .unwrap_err();
+}
+
+#[test]
+fn swap_round_trip_cannot_plant_a_price() {
+    let owner = Addr::unchecked("owner");
+    let test_coins = vec![TestCoin::native("uluna"), TestCoin::cw20("arbLUNA")];
+    let params = ConcentratedPoolParams {
+        amp: f64_to_dec(500f64),
+        gamma: f64_to_dec(0.01),
+        mid_fee: f64_to_dec(0.0003),
+        out_fee: f64_to_dec(0.0045),
+        fee_gamma: f64_to_dec(0.3),
+        repeg_profit_threshold: f64_to_dec(0.00000001),
+        min_price_scale_delta: f64_to_dec(0.0000055),
+        price_scale: f64_to_dec(3.1),
+        ma_half_time: 600,
+        track_asset_balances: None,
+    };
+    let mut helper = Helper::new(&owner, test_coins.clone(), params).unwrap();
+    let luna = helper.assets[&test_coins[0]].clone();
+    let arb = helper.assets[&test_coins[1]].clone();
+    helper
+        .provide_liquidity(
+            &owner,
+            &[
+                luna.with_balance(331222_853205u128),
+                arb.with_balance(106846_081679u128),
+            ],
+        )
+        .unwrap();
+    helper.app.next_block(6);
+
+    let user = Addr::unchecked("attacker");
+    helper.give_me_money(
+        &[
+            luna.with_balance(5_000_000_000000u128),
+            arb.with_balance(1_000_000_000000u128),
+        ],
+        &user,
+    );
+    let arb_before = helper.coin_balance(&test_coins[1], &user);
+
+    helper
+        .swap(
+            &user,
+            &luna.with_balance(331222_853205u128),
+            Some(f64_to_dec(0.5)),
+        )
+        .unwrap();
+    let got = helper.coin_balance(&test_coins[1], &user) - arb_before;
+    helper
+        .swap(&user, &arb.with_balance(got), Some(f64_to_dec(0.5)))
+        .unwrap();
+
+    let ps = helper.query_config().unwrap().pool_state.price_state;
+    let last_price = dec_to_f64(ps.last_price);
+    assert!(
+        (last_price / 3.1 - 1.0).abs() < 0.01,
+        "round trip recorded {last_price}, pool is at 3.1"
+    );
+
+    helper.app.next_block(3600);
+    for i in 0..60 {
+        let offer = if i % 2 == 0 {
+            luna.with_balance(6_600000u128)
+        } else {
+            arb.with_balance(2_100000u128)
+        };
+        helper.swap(&user, &offer, Some(f64_to_dec(0.5))).unwrap();
+    }
+    let ps = helper.query_config().unwrap().pool_state.price_state;
+    let scale = dec_to_f64(ps.price_scale);
+    assert!(
+        (scale / 3.1 - 1.0).abs() < 0.01,
+        "price scale moved to {scale}"
+    );
+}

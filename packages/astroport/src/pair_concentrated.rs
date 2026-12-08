@@ -151,4 +151,13 @@ pub enum QueryMsg {
 }
 
 #[cw_serde]
-pub struct MigrateMsg {}
+#[derive(Default)]
+pub struct MigrateMsg {
+    /// Resets a manipulated pool's price state to this market price: units of the first asset per
+    /// unit of the second.
+    pub reset_price: Option<Decimal>,
+    /// How far the pool's spot price may end up from `reset_price` after the reset, as a
+    /// fraction (0.05 = 5%). The migration fails if the pool's balances can't get that close.
+    /// Defaults to 5%.
+    pub reset_tolerance: Option<Decimal>,
+}

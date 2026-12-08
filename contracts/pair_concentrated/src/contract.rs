@@ -32,9 +32,9 @@ use crate::state::{
 };
 use crate::utils::{
     accumulate_prices, assert_max_spread, assert_slippage_tolerance, before_swap_check,
-    calc_last_prices, calc_provide_fee, check_asset_infos, check_assets, check_cw20_in_pool,
-    check_pair_registered, compute_swap, get_share_in_assets, mint_liquidity_token_message,
-    query_pools,
+    calc_last_prices, calc_provide_fee, calc_spot_price, check_asset_infos, check_assets,
+    check_cw20_in_pool, check_pair_registered, compute_swap, get_share_in_assets,
+    mint_liquidity_token_message, query_pools, reset_price_state,
 };
 
 /// Contract name that is used for migration.
@@ -112,6 +112,7 @@ pub fn instantiate(
             last_price_update: env.block.time.seconds(),
             xcp_profit: Decimal256::zero(),
             xcp_profit_real: Decimal256::zero(),
+            xcp_profit_base: None,
         },
     };
 
@@ -543,7 +544,12 @@ pub fn provide_liquidity(
             slippage_tolerance,
         )?;
 
-        let last_price = assets_diff[0] / assets_diff[1];
+        let xs = pools
+            .iter()
+            .zip(deposits.iter())
+            .map(|(pool, deposit)| pool.amount + *deposit)
+            .collect_vec();
+        let last_price = calc_spot_price(&xs, &config, &env)?;
         config.pool_state.update_price(
             &config.pool_params,
             &env,
@@ -799,7 +805,7 @@ fn swap(
     if (swap_result.dy + swap_result.maker_fee) >= MIN_TRADE_SIZE
         && offer_asset_dec.amount >= MIN_TRADE_SIZE
     {
-        let last_price = swap_result.calc_last_prices(offer_asset_dec.amount, offer_ind);
+        let last_price = calc_spot_price(&xs, &config, &env)?;
 
         // The baseline is taken only when the price update follows, which closes the window
         config
@@ -923,16 +929,52 @@ fn update_config(
 }
 
 #[cfg_attr(not(feature = "library"), entry_point)]
-pub fn migrate(deps: DepsMut, _env: Env, _msg: MigrateMsg) -> Result<Response, ContractError> {
+pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> Result<Response, ContractError> {
     let contract_version = get_contract_version(deps.storage)?;
 
     match contract_version.contract.as_ref() {
         "astroport-pair-concentrated" => match contract_version.version.as_ref() {
             "1.2.6" | "1.2.7" | "1.2.10" | "1.2.11" | "1.2.12" | "1.2.13" | "1.2.14" | "1.2.15"
-            | "1.2.16" => {}
+            | "1.2.16" | "1.2.17" | "1.2.18" => {}
             _ => return Err(ContractError::MigrationError {}),
         },
         _ => return Err(ContractError::MigrationError {}),
+    }
+
+    let mut attrs = vec![];
+    if let Some(market_price) = msg.reset_price {
+        let mut config = CONFIG.load(deps.storage)?;
+        let precisions = Precisions::new(deps.storage)?;
+        let pools = query_pools(deps.querier, &env.contract.address, &config, &precisions)?;
+        let xs = pools.iter().map(|pool| pool.amount).collect_vec();
+        let total_lp = query_supply(&deps.querier, &config.pair_info.liquidity_token)?
+            .to_decimal256(LP_TOKEN_PRECISION)?;
+
+        let old_real_price = calc_last_prices(&xs, &config, &env)?;
+        accumulate_prices(&env, &mut config, old_real_price);
+
+        let tolerance = msg
+            .reset_tolerance
+            .unwrap_or_else(|| Decimal::percent(5))
+            .into();
+        let spot_price = reset_price_state(
+            &mut config,
+            &env,
+            &xs,
+            total_lp,
+            market_price.into(),
+            tolerance,
+        )?;
+        CONFIG.save(deps.storage, &config)?;
+
+        let price_state = &config.pool_state.price_state;
+        attrs.extend([
+            attr("action", "reset_price_state"),
+            attr("spot_price", spot_price.to_string()),
+            attr("price_scale", price_state.price_scale.to_string()),
+            attr("oracle_price", price_state.oracle_price.to_string()),
+            attr("xcp_profit_base", price_state.xcp_profit_real.to_string()),
+        ]);
     }
 
     set_contract_version(deps.storage, CONTRACT_NAME, CONTRACT_VERSION)?;
@@ -941,5 +983,6 @@ pub fn migrate(deps: DepsMut, _env: Env, _msg: MigrateMsg) -> Result<Response, C
         .add_attribute("previous_contract_name", &contract_version.contract)
         .add_attribute("previous_contract_version", &contract_version.version)
         .add_attribute("new_contract_name", CONTRACT_NAME)
-        .add_attribute("new_contract_version", CONTRACT_VERSION))
+        .add_attribute("new_contract_version", CONTRACT_VERSION)
+        .add_attributes(attrs))
 }

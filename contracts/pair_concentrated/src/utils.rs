@@ -265,9 +265,6 @@ pub fn calc_last_prices(xs: &[Decimal256], config: &Config, env: &Env) -> StdRes
     Ok(last_price)
 }
 
-/// The pool's marginal price of asset 1 in asset 0, before fees. Like Curve's get_p(), this is
-/// what the oracle should see after a trade or a deposit. A fee-inclusive quote would sit one fee
-/// above the mid on every update and drift the oracle upwards.
 pub fn calc_spot_price(xs: &[Decimal256], config: &Config, env: &Env) -> StdResult<Decimal256> {
     let mut offer_amount = Decimal256::one().min(xs[0] * OFFER_PERCENT);
     if offer_amount.is_zero() {
@@ -458,22 +455,6 @@ pub fn check_pair_registered(
         .map(|inner| inner.is_some())
 }
 
-/// Resets the price state of a pool whose oracle and price scale were manipulated.
-///
-/// Spot price rises with price scale from around half the pool's balance ratio up to a peak,
-/// then falls as the pool gets too lopsided. Along that rising side, price scale is set to the
-/// value at which the spot price equals `market_price`, so the reset itself creates no
-/// arbitrage. When the current balances can't reach the market price, price scale is set to the
-/// peak, the closest the pool can get. Either way the reset fails unless the resulting spot price
-/// is within `tolerance` of the market price.
-///
-/// The oracle and last price are set to `market_price`, and the profit figures are re-based on
-/// the pool's current virtual price. The pool then repegs towards the market like a fresh pool,
-/// paying for it out of the fees it earns from here on.
-///
-/// Returns the pool's spot price after the reset.
-///
-/// * **xs** - pool balances, not scaled by price scale
 pub fn reset_price_state(
     config: &mut Config,
     env: &Env,
@@ -492,8 +473,7 @@ pub fn reset_price_state(
         calc_spot_price(xs, &probe, env)
     };
 
-    // Walk up the rising side of the spot price curve in 2% steps, starting from half the
-    // balance ratio, where the curve bottoms out
+    // Spot is lowest near half the balance ratio and rises with price scale up to a peak
     let two = Decimal256::from_ratio(2u8, 1u8);
     let step = Decimal256::percent(102);
     let balance_ratio = xs[0] / xs[1];
@@ -514,7 +494,6 @@ pub fn reset_price_state(
         let spot = spot_at(scale)?;
 
         if spot >= market_price {
-            // Crossed the market price: bisect between the last two steps
             let (mut lo, mut hi) = (prev_scale, scale);
             for _ in 0..64 {
                 let mid = (lo + hi) / two;
@@ -528,7 +507,7 @@ pub fn reset_price_state(
         }
 
         if spot < prev_spot {
-            // Passed the peak without reaching the market price: locate the peak
+            // Ternary search for the peak
             let (mut lo, mut hi) = (before_prev_scale, scale);
             let three = Decimal256::from_ratio(3u8, 1u8);
             for _ in 0..64 {
@@ -745,8 +724,6 @@ mod tests {
         swap.dy
     }
 
-    /// Every 30 seconds: a value-neutral round trip of 0.5% of the LUNA side, and an arbitrage
-    /// trade of 0.2% of the pool towards the market price whenever spot is off by more than 0.5%.
     fn trade(
         config: &mut Config,
         xs: &mut [Decimal256],
@@ -774,7 +751,6 @@ mod tests {
 
     const TOLERANCE: Decimal256 = Decimal256::percent(5);
 
-    /// About 12.5 hours of trading, 30 seconds apart
     const ROUNDS: usize = 1500;
 
     fn check_reset(pool: &DamagedPool, market_price: f64, reachable: bool) {
@@ -793,7 +769,6 @@ mod tests {
                 "spot {spot} after the reset, market {market_price}"
             );
         } else {
-            // The peak of the spot price curve: a little short of the market price
             let spot_at = |scale: Decimal256| {
                 let mut probe = config.clone();
                 probe.pool_state.price_state.price_scale = scale;
@@ -813,11 +788,8 @@ mod tests {
         assert_eq!(ps.last_price_update, env.block.time.seconds());
         assert_eq!(ps.xcp_profit, ps.xcp_profit_real);
         assert_eq!(ps.xcp_profit_base, Some(ps.xcp_profit_real));
-        // The pool lost value, so its virtual price is below the baseline of 1. Without the
-        // re-base, the repeg gate would stay shut.
         assert!(ps.xcp_profit_real < Decimal256::one());
 
-        // Control: the same trades without the re-base never move price scale
         let mut frozen = config.clone();
         frozen.pool_state.price_state.xcp_profit_base = None;
         let (mut frozen_xs, mut frozen_env) = (xs.clone(), env.clone());
@@ -831,7 +803,6 @@ mod tests {
         );
         assert_eq!(frozen.pool_state.price_state.price_scale, ps.price_scale);
 
-        // With the re-base the pool keeps trading, earns fees and repegs towards the market
         trade(
             &mut config,
             &mut xs,
@@ -853,8 +824,6 @@ mod tests {
 
     #[test]
     fn reset_luna_arbluna() {
-        // Price before the incident (out of reach for the current balances), and the pool's
-        // last trade price when the state was taken
         check_reset(&LUNA_ARBLUNA, 3.10, false);
         check_reset(&LUNA_ARBLUNA, 2.7437, true);
     }
@@ -873,9 +842,6 @@ mod tests {
             .unwrap_err();
     }
 
-    /// Across market prices from far below to far above the pool's balance ratio, the reset
-    /// either fails or leaves the spot price within tolerance of the market. It never succeeds
-    /// with a price scale that misprices the pool.
     #[test]
     fn reset_never_returns_a_mispriced_pool() {
         for pool in [&LUNA_ARBLUNA, &AMPLUNA_ARBLUNA] {
@@ -898,7 +864,6 @@ mod tests {
                         );
                     }
                     Err(_) => {
-                        // Only out of reach of the current balances
                         let near_ratio = (0.8..=1.5).contains(&(market_price / ratio));
                         assert!(
                             !near_ratio,
@@ -911,8 +876,6 @@ mod tests {
         }
     }
 
-    /// Proposals send raw JSON: `{}` for a plain migration, and a reset without a tolerance.
-    /// Both must parse, with the missing fields as None.
     #[test]
     fn migrate_msg_parses_with_fields_omitted() {
         use astroport::pair_concentrated::MigrateMsg;
@@ -928,7 +891,6 @@ mod tests {
         from_json::<MigrateMsg>(br#"{"reset_prise":"3.1"}"#).unwrap_err();
     }
 
-    /// An exact tolerance turns the peak fallback into an error rather than a near miss.
     #[test]
     fn reset_with_zero_tolerance_rejects_an_unreachable_market() {
         let (mut config, xs, total_lp, env) = load(&LUNA_ARBLUNA);

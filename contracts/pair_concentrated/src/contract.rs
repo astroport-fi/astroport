@@ -544,8 +544,6 @@ pub fn provide_liquidity(
             slippage_tolerance,
         )?;
 
-        // Record the pool's spot price after the deposit. The ratio of the deposit's
-        // leftovers is not a trade price: a near-proportional deposit makes it arbitrary.
         let xs = pools
             .iter()
             .zip(deposits.iter())
@@ -807,9 +805,6 @@ fn swap(
     if (swap_result.dy + swap_result.maker_fee) >= MIN_TRADE_SIZE
         && offer_asset_dec.amount >= MIN_TRADE_SIZE
     {
-        // Record the pool's spot price after the swap, as Curve does. The trade's average
-        // price is not the pool's price: a same-block round trip leaves the pool unchanged
-        // but would plant the return leg's price.
         let last_price = calc_spot_price(&xs, &config, &env)?;
 
         // The baseline is taken only when the price update follows, which closes the window
@@ -955,8 +950,6 @@ pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> Result<Response, Con
         let total_lp = query_supply(&deps.querier, &config.pair_info.liquidity_token)?
             .to_decimal256(LP_TOKEN_PRECISION)?;
 
-        // Close the TWAP period at the pre-reset price, so the time since the last trade isn't
-        // valued at the new one
         let old_real_price = calc_last_prices(&xs, &config, &env)?;
         accumulate_prices(&env, &mut config, old_real_price);
 

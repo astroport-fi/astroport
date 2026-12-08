@@ -2067,9 +2067,6 @@ fn near_proportional_provide_cannot_plant_a_price() {
         )
         .unwrap();
 
-    // Repeatedly add and remove liquidity, sizing the arbLUNA side so that after the provide
-    // fee it exceeds its balanced share by only a few dust units while the LUNA side keeps a
-    // sizeable leftover. The old code recorded the ratio of these leftovers as the last price.
     let user = Addr::unchecked("user");
     let deposit_luna = 25000_000000u128;
     let mut deposit_arb = deposit_luna * 64209_812587u128 / 331222_853205u128;
@@ -2172,7 +2169,6 @@ fn migrate_can_reset_the_price_state() {
         .code_id;
     let before = helper.query_config().unwrap().pool_state.price_state;
 
-    // A plain migration leaves the price state alone
     helper
         .app
         .migrate_contract(
@@ -2187,8 +2183,6 @@ fn migrate_can_reset_the_price_state() {
         before
     );
 
-    // A migration with a market price resets it. An hour passes first: the TWAP for that hour
-    // must stay at the pre-reset price.
     helper.app.next_block(3600);
     let twap_before = helper.query_prices().unwrap().cumulative_prices;
     let res = helper
@@ -2227,7 +2221,6 @@ fn migrate_can_reset_the_price_state() {
             .u128() as f64;
     assert!((spot / 3.05 - 1.0).abs() < 0.01, "spot {spot}");
 
-    // The pool keeps trading normally afterwards
     let user = Addr::unchecked("user");
     for i in 0..10 {
         helper.app.next_block(30);
@@ -2240,7 +2233,6 @@ fn migrate_can_reset_the_price_state() {
         helper.swap(&user, &offer, Some(f64_to_dec(0.02))).unwrap();
     }
 
-    // Migrating a broken input is refused rather than writing a bad state
     helper
         .app
         .migrate_contract(
@@ -2255,10 +2247,6 @@ fn migrate_can_reset_the_price_state() {
         .unwrap_err();
 }
 
-/// A swap followed by its reverse in the same block leaves the pool where it was, but used to
-/// record the return leg's average price (4.81 on a pool priced at 3.10). After a quiet spell,
-/// dust swaps pulled the oracle and the price scale towards it, and the attacker took the
-/// difference from LPs. The swap path now records the pool's spot price after the trade.
 #[test]
 fn swap_round_trip_cannot_plant_a_price() {
     let owner = Addr::unchecked("owner");
@@ -2318,7 +2306,6 @@ fn swap_round_trip_cannot_plant_a_price() {
         "round trip recorded {last_price}, pool is at 3.1"
     );
 
-    // A quiet hour, then dust swaps that used to drag the scale to 4.79.
     helper.app.next_block(3600);
     for i in 0..60 {
         let offer = if i % 2 == 0 {

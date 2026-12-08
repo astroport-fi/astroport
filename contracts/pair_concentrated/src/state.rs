@@ -221,8 +221,6 @@ pub struct PriceState {
     pub xcp_profit: Decimal256,
     /// Profits due to fees inclusive of realized losses from rebalancing
     pub xcp_profit_real: Decimal256,
-    /// Virtual price the profit figures are measured from. None means 1, the virtual price at the
-    /// first provide. Set when the price state is reset after a loss, so repegging keeps working.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xcp_profit_base: Option<Decimal256>,
 }
@@ -390,8 +388,6 @@ impl PoolState {
                 pool_params.ma_half_time,
             );
             let alpha = half_float_pow(arg)?;
-            // Cap the price that goes into the EMA at 2 x price_scale, as Curve does,
-            // so that a single recorded price cannot drag the oracle arbitrarily far.
             let capped_last_price = price_state
                 .last_price
                 .min(price_state.price_scale * Decimal256::from_ratio(2u8, 1u8));
@@ -1358,7 +1354,6 @@ mod test {
             initial_time: 0,
             price_state: PriceState {
                 oracle_price: f64_to_dec256(2f64),
-                // A bogus price recorded by the previous action
                 last_price: f64_to_dec256(1_000_000f64),
                 price_scale: f64_to_dec256(2f64),
                 last_price_update: 0,

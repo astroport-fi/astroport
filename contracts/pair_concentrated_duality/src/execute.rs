@@ -525,9 +525,6 @@ fn swap(
     if (swap_result.dy + swap_result.maker_fee + swap_result.share_fee) >= MIN_TRADE_SIZE
         && offer_asset_dec.amount >= MIN_TRADE_SIZE
     {
-        // Record the pool's spot price after the swap, as Curve does. The trade's average
-        // price is not the pool's price: a same-block round trip leaves the pool unchanged
-        // but would plant the return leg's price.
         let last_price = calc_spot_price(&xs, &config, &env)?;
 
         // update_price() works only with internal representation

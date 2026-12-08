@@ -161,8 +161,6 @@ pub(crate) fn calculate_shares(
             slippage_tolerance,
         )?;
 
-        // Record the pool's spot price after the deposit. The ratio of the deposit's
-        // leftovers is not a trade price: a near-proportional deposit makes it arbitrary.
         let xs = pools
             .iter()
             .zip(deposits.iter())

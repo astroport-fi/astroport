@@ -223,9 +223,6 @@ pub fn calc_last_prices(xs: &[Decimal256], config: &Config, env: &Env) -> StdRes
     Ok(last_price)
 }
 
-/// The pool's marginal price of asset 1 in asset 0, before fees. Like Curve's get_p(), this is
-/// what the oracle should see after a trade or a deposit. A fee-inclusive quote would sit one fee
-/// above the mid on every update and drift the oracle upwards.
 pub fn calc_spot_price(xs: &[Decimal256], config: &Config, env: &Env) -> StdResult<Decimal256> {
     let mut offer_amount = Decimal256::one().min(xs[0] * OFFER_PERCENT);
     if offer_amount.is_zero() {

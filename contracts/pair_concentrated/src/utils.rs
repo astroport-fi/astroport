@@ -244,8 +244,6 @@ pub(crate) fn calculate_shares(
             slippage_tolerance,
         )?;
 
-        // Record the pool's spot price after the deposit. The ratio of the deposit's
-        // leftovers is not a trade price: a near-proportional deposit makes it arbitrary.
         let xs = pools
             .iter()
             .zip(deposits.iter())
@@ -384,9 +382,6 @@ mod tests {
         let xs = pools.iter().map(|pool| pool.amount).collect_vec();
         let spot_before = calc_last_prices(&xs, &config, &env).unwrap();
 
-        // Size the arbLUNA side so that, after the provide fee, it exceeds its balanced share
-        // by only a few dust units while the LUNA side keeps a sizeable leftover. The old
-        // code recorded the ratio of these two leftovers as the pool's last price.
         let deposit_luna = dec("25000");
         let target_leftover = dec("0.00005");
         let mut deposit_arb = deposit_luna * xs[1] / xs[0];

@@ -1566,7 +1566,6 @@ fn test_frontrun_before_initial_provide() {
 
     // price scale changed, however it isn't equal to 10 because of repegging
     // But next swaps will align price back to the market value.
-    // The oracle input is capped at 2 x price_scale, so the donation can't drag price scale far
     let config = helper.query_config().unwrap();
     let price_scale = config.pool_state.price_state.price_scale;
     assert!(

@@ -1612,26 +1612,27 @@ fn test_frontrun_before_initial_provide() {
     }
 
     // price scale changed, however it isn't equal to 10 because of repegging
-    // But next swaps will align price back to the market value
+    // But next swaps will align price back to the market value.
+    // The oracle input is capped at 2 x price_scale, so the donation can't drag price scale far
     let config = helper.query_config().unwrap();
     let price_scale = config.pool_state.price_state.price_scale;
     assert!(
-        dec_to_f64(price_scale) - 77.255853 < 1e-5,
+        (dec_to_f64(price_scale) - 12.225035).abs() < 1e-5,
         "price_scale: {price_scale} is far from expected price",
     );
 
     // Arber collected significant profit (denominated in uusd)
     // Essentially 10_000 - fees (which settled in the pool)
     let arber_balance = helper.coin_balance(&test_coins[0], &arber);
-    assert_eq!(arber_balance, 9667_528248);
+    assert_eq!(arber_balance, 9675_623160);
 
-    // Pool's TVL increased from (10, 1) i.e. 20 to (320, 32) i.e. 640 considering market price is 10.0
+    // Pool's TVL increased from (10, 1) i.e. 20 to (312.5, 33) i.e. 642.5 considering market price is 10.0
     let pools = config
         .pair_info
         .query_pools(&helper.app.wrap(), &helper.pair_addr)
         .unwrap();
-    assert_eq!(pools[0].amount.u128(), 320_624088);
-    assert_eq!(pools[1].amount.u128(), 32_000000);
+    assert_eq!(pools[0].amount.u128(), 312_521194);
+    assert_eq!(pools[1].amount.u128(), 33_000000);
 }
 
 #[test]

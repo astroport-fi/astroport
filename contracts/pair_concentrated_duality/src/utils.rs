@@ -9,7 +9,8 @@ use astroport::pair::MIN_TRADE_SIZE;
 use astroport::querier::query_native_supply;
 use astroport_pcl_common::state::{Config, Precisions};
 use astroport_pcl_common::utils::{
-    assert_slippage_tolerance, calc_provide_fee, check_assets, check_pair_registered,
+    assert_slippage_tolerance, calc_last_prices, calc_provide_fee, check_assets,
+    check_pair_registered,
 };
 use astroport_pcl_common::{calc_d, get_xcp};
 
@@ -160,7 +161,14 @@ pub(crate) fn calculate_shares(
             slippage_tolerance,
         )?;
 
-        let last_price = assets_diff[0] / assets_diff[1];
+        // Record the pool's spot price after the deposit. The ratio of the deposit's
+        // leftovers is not a trade price: a near-proportional deposit makes it arbitrary.
+        let xs = pools
+            .iter()
+            .zip(deposits.iter())
+            .map(|(pool, deposit)| pool.amount + *deposit)
+            .collect_vec();
+        let last_price = calc_last_prices(&xs, config, env)?;
         config.pool_state.update_price(
             &config.pool_params,
             env,

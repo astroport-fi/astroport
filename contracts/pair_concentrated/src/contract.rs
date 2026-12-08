@@ -955,12 +955,29 @@ pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> Result<Response, Con
         let total_lp = query_supply(&deps.querier, &config.pair_info.liquidity_token)?
             .to_decimal256(LP_TOKEN_PRECISION)?;
 
-        reset_price_state(&mut config, &env, &xs, total_lp, market_price.into())?;
+        // Close the TWAP period at the pre-reset price, so the time since the last trade isn't
+        // valued at the new one
+        let old_real_price = calc_last_prices(&xs, &config, &env)?;
+        accumulate_prices(&env, &mut config, old_real_price);
+
+        let tolerance = msg
+            .reset_tolerance
+            .unwrap_or_else(|| Decimal::percent(5))
+            .into();
+        let spot_price = reset_price_state(
+            &mut config,
+            &env,
+            &xs,
+            total_lp,
+            market_price.into(),
+            tolerance,
+        )?;
         CONFIG.save(deps.storage, &config)?;
 
         let price_state = &config.pool_state.price_state;
         attrs.extend([
             attr("action", "reset_price_state"),
+            attr("spot_price", spot_price.to_string()),
             attr("price_scale", price_state.price_scale.to_string()),
             attr("oracle_price", price_state.oracle_price.to_string()),
             attr("xcp_profit_base", price_state.xcp_profit_real.to_string()),

@@ -157,4 +157,8 @@ pub struct MigrateMsg {
     /// The value is the pool's market price: how many units of the first asset one unit of the
     /// second is worth.
     pub reset_price: Option<Decimal>,
+    /// How far the pool's spot price may end up from `reset_price` after the reset, as a
+    /// fraction (0.05 = 5%). The migration fails if the pool's balances can't get that close.
+    /// Defaults to 5%.
+    pub reset_tolerance: Option<Decimal>,
 }

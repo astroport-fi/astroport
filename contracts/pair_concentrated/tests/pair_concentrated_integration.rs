@@ -2187,7 +2187,10 @@ fn migrate_can_reset_the_price_state() {
         before
     );
 
-    // A migration with a market price resets it
+    // A migration with a market price resets it. An hour passes first: the TWAP for that hour
+    // must stay at the pre-reset price.
+    helper.app.next_block(3600);
+    let twap_before = helper.query_prices().unwrap().cumulative_prices;
     let res = helper
         .app
         .migrate_contract(
@@ -2195,6 +2198,7 @@ fn migrate_can_reset_the_price_state() {
             helper.pair_addr.clone(),
             &MigrateMsg {
                 reset_price: Some(f64_to_dec(3.05)),
+                reset_tolerance: None,
             },
             pair_code_id,
         )
@@ -2204,6 +2208,11 @@ fn migrate_can_reset_the_price_state() {
         .iter()
         .flat_map(|e| &e.attributes)
         .any(|a| a.key == "action" && a.value == "reset_price_state"));
+
+    assert_eq!(
+        helper.query_prices().unwrap().cumulative_prices,
+        twap_before
+    );
 
     let after = helper.query_config().unwrap().pool_state.price_state;
     assert_eq!(after.oracle_price, f64_to_dec::<Decimal256>(3.05));
@@ -2239,6 +2248,7 @@ fn migrate_can_reset_the_price_state() {
             helper.pair_addr.clone(),
             &MigrateMsg {
                 reset_price: Some(Decimal::zero()),
+                reset_tolerance: None,
             },
             pair_code_id,
         )

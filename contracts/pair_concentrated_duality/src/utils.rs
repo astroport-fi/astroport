@@ -9,7 +9,7 @@ use astroport::pair::MIN_TRADE_SIZE;
 use astroport::querier::query_native_supply;
 use astroport_pcl_common::state::{Config, Precisions};
 use astroport_pcl_common::utils::{
-    assert_slippage_tolerance, calc_last_prices, calc_provide_fee, calc_spot_price, check_assets,
+    assert_slippage_tolerance, calc_provide_fee, calc_spot_price, check_assets,
     check_pair_registered,
 };
 use astroport_pcl_common::{calc_d, get_xcp};

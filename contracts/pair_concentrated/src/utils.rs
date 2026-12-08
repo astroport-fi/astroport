@@ -1,6 +1,6 @@
 use astroport::cosmwasm_ext::{AbsDiff, DecimalToInteger, IntegerToDecimal};
 use astroport_pcl_common::utils::{
-    assert_slippage_tolerance, calc_last_prices, calc_provide_fee, calc_spot_price, check_assets,
+    assert_slippage_tolerance, calc_provide_fee, calc_spot_price, check_assets,
     check_pair_registered,
 };
 use astroport_pcl_common::{calc_d, get_xcp};
@@ -269,6 +269,8 @@ mod tests {
 
     use cosmwasm_std::testing::{mock_env, MockStorage};
     use cosmwasm_std::{BlockInfo, Timestamp};
+
+    use astroport_pcl_common::utils::calc_last_prices;
 
     use super::*;
 

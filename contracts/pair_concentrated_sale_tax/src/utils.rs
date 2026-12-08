@@ -1,7 +1,7 @@
 use astroport::cosmwasm_ext::{AbsDiff, DecimalToInteger, IntegerToDecimal};
 use astroport::pair_xyk_sale_tax::TaxConfigChecked;
 use astroport_pcl_common::utils::{
-    assert_slippage_tolerance, calc_last_prices, calc_provide_fee, calc_spot_price, check_assets,
+    assert_slippage_tolerance, calc_provide_fee, calc_spot_price, check_assets,
     check_pair_registered, compute_offer_amount, compute_swap, SwapResult,
 };
 use astroport_pcl_common::{calc_d, get_xcp};

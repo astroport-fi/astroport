@@ -20,8 +20,8 @@ use astroport::querier::{query_factory_config, query_fee_info, query_native_supp
 use astroport::token_factory::tf_burn_msg;
 use astroport_pcl_common::state::Precisions;
 use astroport_pcl_common::utils::{
-    accumulate_prices, assert_max_spread, before_swap_check, calc_last_prices, compute_swap,
-    get_share_in_assets, mint_liquidity_token_message,
+    accumulate_prices, assert_max_spread, before_swap_check, calc_last_prices, calc_spot_price,
+    compute_swap, get_share_in_assets, mint_liquidity_token_message,
 };
 
 use crate::error::ContractError;
@@ -525,7 +525,7 @@ fn swap(
     if (swap_result.dy + swap_result.maker_fee + swap_result.share_fee) >= MIN_TRADE_SIZE
         && offer_asset_dec.amount >= MIN_TRADE_SIZE
     {
-        let last_price = swap_result.calc_last_price(offer_asset_dec.amount, offer_ind);
+        let last_price = calc_spot_price(&xs, &config, &env)?;
 
         // update_price() works only with internal representation
         let ixs = [xs[0], xs[1] * config.pool_state.price_state.price_scale];

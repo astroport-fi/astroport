@@ -223,6 +223,25 @@ pub fn calc_last_prices(xs: &[Decimal256], config: &Config, env: &Env) -> StdRes
     Ok(last_price)
 }
 
+pub fn calc_spot_price(xs: &[Decimal256], config: &Config, env: &Env) -> StdResult<Decimal256> {
+    let mut offer_amount = Decimal256::one().min(xs[0] * OFFER_PERCENT);
+    if offer_amount.is_zero() {
+        offer_amount = Decimal256::raw(1u128);
+    }
+
+    let price_scale = config.pool_state.price_state.price_scale;
+    let mut ixs = vec![xs[0], xs[1] * price_scale];
+    let amp_gamma = config.pool_state.get_amp_gamma(env);
+    let d = calc_d(&ixs, &amp_gamma)?;
+    ixs[0] += offer_amount;
+    let new_y = calc_y(&ixs, d, &amp_gamma, 1)?;
+    let dy = ixs[1].checked_sub(new_y)? / price_scale;
+
+    offer_amount
+        .checked_div(dy)
+        .map_err(|e| StdError::generic_err(e.to_string()))
+}
+
 /// Accumulate token prices for the assets in the pool.
 pub fn accumulate_prices(env: &Env, config: &mut Config, last_real_price: Decimal256) {
     let block_time = env.block.time.seconds();

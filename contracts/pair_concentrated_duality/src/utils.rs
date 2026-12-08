@@ -9,7 +9,8 @@ use astroport::pair::MIN_TRADE_SIZE;
 use astroport::querier::query_native_supply;
 use astroport_pcl_common::state::{Config, Precisions};
 use astroport_pcl_common::utils::{
-    assert_slippage_tolerance, calc_provide_fee, check_assets, check_pair_registered,
+    assert_slippage_tolerance, calc_provide_fee, calc_spot_price, check_assets,
+    check_pair_registered,
 };
 use astroport_pcl_common::{calc_d, get_xcp};
 
@@ -160,7 +161,12 @@ pub(crate) fn calculate_shares(
             slippage_tolerance,
         )?;
 
-        let last_price = assets_diff[0] / assets_diff[1];
+        let xs = pools
+            .iter()
+            .zip(deposits.iter())
+            .map(|(pool, deposit)| pool.amount + *deposit)
+            .collect_vec();
+        let last_price = calc_spot_price(&xs, config, env)?;
         config.pool_state.update_price(
             &config.pool_params,
             env,

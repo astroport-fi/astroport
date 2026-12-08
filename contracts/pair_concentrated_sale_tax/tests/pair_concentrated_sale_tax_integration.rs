@@ -1604,26 +1604,26 @@ fn test_frontrun_before_initial_provide() {
     }
 
     // price scale changed, however it isn't equal to 10 because of repegging
-    // But next swaps will align price back to the market value
+    // But next swaps will align price back to the market value.
     let config = helper.query_config().unwrap();
     let price_scale = config.pool_state.price_state.price_scale;
     assert!(
-        dec_to_f64(price_scale) - 77.255853 < 1e-5,
+        (dec_to_f64(price_scale) - 12.191798).abs() < 1e-5,
         "price_scale: {price_scale} is far from expected price",
     );
 
     // Arber collected significant profit (denominated in uusd)
     // Essentially 10_000 - fees (which settled in the pool)
     let arber_balance = helper.coin_balance(&test_coins[0], &arber);
-    assert_eq!(arber_balance, 9667_528248);
+    assert_eq!(arber_balance, 9675_618051);
 
-    // Pool's TVL increased from (10, 1) i.e. 20 to (320, 32) i.e. 640 considering market price is 10.0
+    // Pool's TVL increased from (10, 1) i.e. 20 to (312.5, 33) i.e. 642.5 considering market price is 10.0
     let pools = config
         .pair_info
         .query_pools(&helper.app.wrap(), &helper.pair_addr)
         .unwrap();
-    assert_eq!(pools[0].amount.u128(), 320_624088);
-    assert_eq!(pools[1].amount.u128(), 32_000000);
+    assert_eq!(pools[0].amount.u128(), 312_526235);
+    assert_eq!(pools[1].amount.u128(), 33_000000);
 }
 
 #[test]
@@ -1694,7 +1694,7 @@ fn check_correct_fee_share() {
         .last_price;
     assert_eq!(
         last_price,
-        Decimal256::from_str("1.001187607454013938").unwrap()
+        Decimal256::from_str("1.00002547691681928").unwrap()
     );
 
     // Check that the shared fees are sent
@@ -1722,7 +1722,7 @@ fn check_correct_fee_share() {
         .last_price;
     assert_eq!(
         last_price,
-        Decimal256::from_str("0.998842355796925899").unwrap()
+        Decimal256::from_str("1.00000012189799475").unwrap()
     );
 
     helper
@@ -1741,7 +1741,7 @@ fn check_correct_fee_share() {
         .last_price;
     assert_eq!(
         last_price,
-        Decimal256::from_str("1.00118760696709103").unwrap()
+        Decimal256::from_str("1.000025476507856498").unwrap()
     );
 
     // Disable fee share

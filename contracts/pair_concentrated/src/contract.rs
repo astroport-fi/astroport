@@ -38,8 +38,9 @@ use astroport_pcl_common::state::{
     AmpGamma, Config, PoolParams, PoolState, Precisions, PriceState,
 };
 use astroport_pcl_common::utils::{
-    accumulate_prices, assert_max_spread, before_swap_check, calc_last_prices, check_asset_infos,
-    check_cw20_in_pool, compute_swap, get_share_in_assets, mint_liquidity_token_message,
+    accumulate_prices, assert_max_spread, before_swap_check, calc_last_prices, calc_spot_price,
+    check_asset_infos, check_cw20_in_pool, compute_swap, get_share_in_assets,
+    mint_liquidity_token_message,
 };
 
 use crate::error::ContractError;
@@ -759,7 +760,7 @@ fn swap(
     if (swap_result.dy + swap_result.maker_fee + swap_result.share_fee) >= MIN_TRADE_SIZE
         && offer_asset_dec.amount >= MIN_TRADE_SIZE
     {
-        let last_price = swap_result.calc_last_price(offer_asset_dec.amount, offer_ind);
+        let last_price = calc_spot_price(&xs, &config, &env)?;
 
         // update_price() works only with internal representation
         xs[1] *= config.pool_state.price_state.price_scale;

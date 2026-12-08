@@ -1,6 +1,7 @@
 use astroport::cosmwasm_ext::{AbsDiff, DecimalToInteger, IntegerToDecimal};
 use astroport_pcl_common::utils::{
-    assert_slippage_tolerance, calc_provide_fee, check_assets, check_pair_registered,
+    assert_slippage_tolerance, calc_provide_fee, calc_spot_price, check_assets,
+    check_pair_registered,
 };
 use astroport_pcl_common::{calc_d, get_xcp};
 use cosmwasm_std::{
@@ -243,7 +244,12 @@ pub(crate) fn calculate_shares(
             slippage_tolerance,
         )?;
 
-        let last_price = assets_diff[0] / assets_diff[1];
+        let xs = pools
+            .iter()
+            .zip(deposits.iter())
+            .map(|(pool, deposit)| pool.amount + *deposit)
+            .collect_vec();
+        let last_price = calc_spot_price(&xs, config, env)?;
         config.pool_state.update_price(
             &config.pool_params,
             env,
@@ -263,6 +269,8 @@ mod tests {
 
     use cosmwasm_std::testing::{mock_env, MockStorage};
     use cosmwasm_std::{BlockInfo, Timestamp};
+
+    use astroport_pcl_common::utils::calc_last_prices;
 
     use super::*;
 
@@ -296,5 +304,129 @@ mod tests {
         assert_eq!(buffer.head(), 0);
         assert_eq!(dec_to_f64(obs.price_sma), 2.0);
         assert_eq!(dec_to_f64(obs.price), 2.0);
+    }
+    fn dec(val: &str) -> Decimal256 {
+        Decimal256::from_str(val).unwrap()
+    }
+
+    /// LUNA/arbLUNA PCL pool on Terra one block before the 2026-12-08 incident (height 24106081).
+    fn luna_arbluna_before_incident() -> (Config, Vec<DecimalAsset>, Decimal256, Env) {
+        use astroport::asset::{native_asset_info, token_asset_info, PairInfo};
+        use astroport::factory::PairType;
+        use astroport_pcl_common::state::{AmpGamma, PoolParams, PoolState, PriceState};
+        use cosmwasm_std::{Addr, Decimal};
+
+        let asset_infos = vec![
+            native_asset_info("uluna".to_string()),
+            token_asset_info(Addr::unchecked("arbluna")),
+        ];
+        let config = Config {
+            pair_info: PairInfo {
+                asset_infos: asset_infos.clone(),
+                contract_addr: Addr::unchecked("pair"),
+                liquidity_token: "lp".to_string(),
+                pair_type: PairType::Custom("concentrated".to_string()),
+            },
+            factory_addr: Addr::unchecked("factory"),
+            block_time_last: 0,
+            cumulative_prices: vec![],
+            pool_params: PoolParams {
+                mid_fee: Decimal::from_str("0.0003").unwrap(),
+                out_fee: Decimal::from_str("0.0045").unwrap(),
+                fee_gamma: Decimal::from_str("0.3").unwrap(),
+                repeg_profit_threshold: Decimal::from_str("0.00000001").unwrap(),
+                min_price_scale_delta: Decimal::from_str("0.0000055").unwrap(),
+                ma_half_time: 600,
+                ..Default::default()
+            },
+            pool_state: PoolState {
+                initial: AmpGamma::default(),
+                future: AmpGamma {
+                    amp: Decimal::from_str("500").unwrap(),
+                    gamma: Decimal::from_str("0.01").unwrap(),
+                },
+                future_time: 1755772208,
+                initial_time: 0,
+                price_state: PriceState {
+                    oracle_price: dec("3.101169782945204469"),
+                    last_price: dec("3.102972008227689457"),
+                    price_scale: dec("2.376101292324923618"),
+                    last_price_update: 1796733031,
+                    xcp_profit: dec("1.007781377457951586"),
+                    xcp_profit_real: dec("1.002339984178931097"),
+                    ..Default::default()
+                },
+            },
+            owner: None,
+            track_asset_balances: false,
+            fee_share: None,
+            tracker_addr: None,
+        };
+        let pools = vec![
+            DecimalAsset {
+                info: asset_infos[0].clone(),
+                amount: dec("331222.853205"),
+            },
+            DecimalAsset {
+                info: asset_infos[1].clone(),
+                amount: dec("64209.812587"),
+            },
+        ];
+        let mut env = mock_env();
+        env.block.time = Timestamp::from_seconds(1796739307);
+
+        (config, pools, dec("154881.84384"), env)
+    }
+
+    #[test]
+    fn near_proportional_provide_records_spot_price() {
+        let (config, pools, total_share, env) = luna_arbluna_before_incident();
+        let xs = pools.iter().map(|pool| pool.amount).collect_vec();
+        let spot_before = calc_last_prices(&xs, &config, &env).unwrap();
+
+        let deposit_luna = dec("25000");
+        let target_leftover = dec("0.00005");
+        let mut deposit_arb = deposit_luna * xs[1] / xs[0];
+        for _ in 0..100 {
+            let mut cfg = config.clone();
+            let mut pools = pools.clone();
+            let (share, _) = calculate_shares(
+                &env,
+                &mut cfg,
+                &mut pools,
+                total_share,
+                vec![deposit_luna, deposit_arb],
+                None,
+            )
+            .unwrap();
+            let share = share.to_decimal256(LP_TOKEN_PRECISION).unwrap();
+            let balanced_arb = (xs[1] + deposit_arb) * share / (total_share + share);
+            deposit_arb = balanced_arb + target_leftover;
+        }
+
+        let mut cfg = config.clone();
+        let mut pools = pools.clone();
+        calculate_shares(
+            &env,
+            &mut cfg,
+            &mut pools,
+            total_share,
+            vec![deposit_luna, deposit_arb],
+            None,
+        )
+        .unwrap();
+
+        let price_state = &cfg.pool_state.price_state;
+        assert_eq!(
+            price_state.last_price_update,
+            env.block.time.seconds(),
+            "the provide is expected to update the price"
+        );
+        let deviation = dec_to_f64(price_state.last_price) / dec_to_f64(spot_before) - 1.0;
+        assert!(
+            deviation.abs() < 0.01,
+            "provide recorded {} as last price, spot before was {spot_before}",
+            price_state.last_price
+        );
     }
 }

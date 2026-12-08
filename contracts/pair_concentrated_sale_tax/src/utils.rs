@@ -1,8 +1,8 @@
 use astroport::cosmwasm_ext::{AbsDiff, DecimalToInteger, IntegerToDecimal};
 use astroport::pair_xyk_sale_tax::TaxConfigChecked;
 use astroport_pcl_common::utils::{
-    assert_slippage_tolerance, calc_provide_fee, check_assets, check_pair_registered,
-    compute_offer_amount, compute_swap, SwapResult,
+    assert_slippage_tolerance, calc_provide_fee, calc_spot_price, check_assets,
+    check_pair_registered, compute_offer_amount, compute_swap, SwapResult,
 };
 use astroport_pcl_common::{calc_d, get_xcp};
 use cosmwasm_std::{
@@ -312,7 +312,12 @@ pub(crate) fn calculate_shares(
             slippage_tolerance,
         )?;
 
-        let last_price = assets_diff[0] / assets_diff[1];
+        let xs = pools
+            .iter()
+            .zip(deposits.iter())
+            .map(|(pool, deposit)| pool.amount + *deposit)
+            .collect_vec();
+        let last_price = calc_spot_price(&xs, config, env)?;
         config.pool_state.update_price(
             &config.pool_params,
             env,

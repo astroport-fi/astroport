@@ -2036,3 +2036,98 @@ fn update_messages_without_new_field_are_accepted() {
         })
     ));
 }
+
+#[test]
+fn near_proportional_provide_cannot_plant_a_price() {
+    // LUNA/arbLUNA on Terra one block before the 2026-12-08 incident (height 24106081)
+    let owner = Addr::unchecked("owner");
+    let test_coins = vec![TestCoin::native("uluna"), TestCoin::cw20("arbLUNA")];
+    let params = ConcentratedPoolParams {
+        amp: f64_to_dec(500f64),
+        gamma: f64_to_dec(0.01),
+        mid_fee: f64_to_dec(0.0003),
+        out_fee: f64_to_dec(0.0045),
+        fee_gamma: f64_to_dec(0.3),
+        repeg_profit_threshold: f64_to_dec(0.00000001),
+        min_price_scale_delta: f64_to_dec(0.0000055),
+        price_scale: "2.376101292324923618".parse().unwrap(),
+        ma_half_time: 600,
+        track_asset_balances: None,
+    };
+    let mut helper = Helper::new(&owner, test_coins.clone(), params).unwrap();
+    let luna = &helper.assets[&test_coins[0]].clone();
+    let arb = &helper.assets[&test_coins[1]].clone();
+    helper
+        .provide_liquidity(
+            &owner,
+            &[
+                luna.with_balance(331222_853205u128),
+                arb.with_balance(64209_812587u128),
+            ],
+        )
+        .unwrap();
+
+    // Repeatedly add and remove liquidity, sizing the arbLUNA side so that after the provide
+    // fee it exceeds its balanced share by only a few dust units while the LUNA side keeps a
+    // sizeable leftover. The old code recorded the ratio of these leftovers as the last price.
+    let user = Addr::unchecked("user");
+    let deposit_luna = 25000_000000u128;
+    let mut deposit_arb = deposit_luna * 64209_812587u128 / 331222_853205u128;
+    let mut price_updates = 0;
+    for _ in 0..30 {
+        let pool = helper.query_pool().unwrap();
+        let (x1, total_share) = (pool.assets[1].amount.u128(), pool.total_share.u128());
+        let probe = 100_000000u128;
+        let spot_before = probe as f64
+            / helper
+                .simulate_swap(&luna.with_balance(probe), None)
+                .unwrap()
+                .return_amount
+                .u128() as f64;
+        let last_price_before = helper
+            .query_config()
+            .unwrap()
+            .pool_state
+            .price_state
+            .last_price;
+
+        helper.give_me_money(
+            &[
+                luna.with_balance(deposit_luna),
+                arb.with_balance(deposit_arb),
+            ],
+            &user,
+        );
+        helper
+            .provide_liquidity(
+                &user,
+                &[
+                    luna.with_balance(deposit_luna),
+                    arb.with_balance(deposit_arb),
+                ],
+            )
+            .unwrap();
+
+        let last_price = helper
+            .query_config()
+            .unwrap()
+            .pool_state
+            .price_state
+            .last_price;
+        if last_price != last_price_before {
+            price_updates += 1;
+            let deviation = dec_to_f64(last_price) / spot_before - 1.0;
+            assert!(
+                deviation.abs() < 0.02,
+                "provide recorded {last_price} as last price, spot before was {spot_before}"
+            );
+        }
+
+        let share = helper.token_balance(&helper.lp_token, &user);
+        let balanced_arb = (x1 + deposit_arb) * share / (total_share + share);
+        deposit_arb = balanced_arb + 50;
+        helper.withdraw_liquidity(&user, share, vec![]).unwrap();
+    }
+
+    assert!(price_updates > 0, "no provide updated the price");
+}

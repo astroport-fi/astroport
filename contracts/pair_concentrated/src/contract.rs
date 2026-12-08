@@ -543,7 +543,14 @@ pub fn provide_liquidity(
             slippage_tolerance,
         )?;
 
-        let last_price = assets_diff[0] / assets_diff[1];
+        // Record the pool's spot price after the deposit. The ratio of the deposit's
+        // leftovers is not a trade price: a near-proportional deposit makes it arbitrary.
+        let xs = pools
+            .iter()
+            .zip(deposits.iter())
+            .map(|(pool, deposit)| pool.amount + *deposit)
+            .collect_vec();
+        let last_price = calc_last_prices(&xs, &config, &env)?;
         config.pool_state.update_price(
             &config.pool_params,
             &env,
@@ -929,7 +936,7 @@ pub fn migrate(deps: DepsMut, _env: Env, _msg: MigrateMsg) -> Result<Response, C
     match contract_version.contract.as_ref() {
         "astroport-pair-concentrated" => match contract_version.version.as_ref() {
             "1.2.6" | "1.2.7" | "1.2.10" | "1.2.11" | "1.2.12" | "1.2.13" | "1.2.14" | "1.2.15"
-            | "1.2.16" => {}
+            | "1.2.16" | "1.2.17" => {}
             _ => return Err(ContractError::MigrationError {}),
         },
         _ => return Err(ContractError::MigrationError {}),

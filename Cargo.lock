@@ -366,7 +366,7 @@ dependencies = [
 
 [[package]]
 name = "astroport-pair-concentrated"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "anyhow",
  "astroport 5.18.0",
@@ -597,7 +597,7 @@ dependencies = [
 
 [[package]]
 name = "astroport-pcl-common"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "anyhow",
  "astroport 5.18.0",

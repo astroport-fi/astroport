@@ -5,6 +5,7 @@ members = [
     "contracts/factory",
     "contracts/pair",
     "contracts/pair_stable",
+    "contracts/pair_lsd",
     "contracts/pair_concentrated",
     "contracts/pair_astro_converter",
     "contracts/pair_astro_converter_terra",

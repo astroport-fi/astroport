@@ -505,6 +505,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "astroport-pair-lsd"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "astroport 5.18.0",
+ "astroport-circular-buffer 0.2.0",
+ "astroport-factory 1.10.0",
+ "astroport-native-coin-registry 1.1.0",
+ "astroport-test",
+ "cosmwasm-schema",
+ "cosmwasm-std",
+ "cw-storage-plus 1.2.0",
+ "cw-utils 1.0.3",
+ "cw2 1.1.2",
+ "cw20 1.1.2",
+ "cw20-base 1.1.2",
+ "derivative",
+ "itertools 0.12.1",
+ "thiserror",
+]
+
+[[package]]
 name = "astroport-pair-stable"
 version = "4.2.0"
 dependencies = [

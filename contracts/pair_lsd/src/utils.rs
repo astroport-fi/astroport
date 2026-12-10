@@ -16,13 +16,36 @@ use astroport::observation::{
     safe_sma_buffer_not_full, safe_sma_calculation, Observation, PrecommitObservation,
 };
 use astroport::pair::TWAP_PRECISION;
-use astroport::querier::query_factory_config;
+use astroport::querier::{query_factory_config, query_fee_info, FeeInfo};
 use astroport_circular_buffer::error::BufferResult;
 use astroport_circular_buffer::BufferManager;
 
 use crate::error::ContractError;
 use crate::math::{calc_y, compute_d};
+use crate::rates::Rates;
 use crate::state::{get_precision, Config, OBSERVATIONS};
+
+pub const MAX_FEE_BPS: u16 = 100;
+
+pub(crate) fn fee_info<C: CustomQuery>(querier: &QuerierWrapper<C>, config: &Config) -> FeeInfo {
+    let total_fee_rate = Decimal::from_ratio(config.fee_bps, 10000u16);
+
+    match query_fee_info(
+        querier,
+        &config.factory_addr,
+        config.pair_info.pair_type.clone(),
+    ) {
+        Ok(factory_fee) => FeeInfo {
+            total_fee_rate,
+            ..factory_fee
+        },
+        Err(_) => FeeInfo {
+            fee_address: None,
+            total_fee_rate,
+            maker_fee_rate: Decimal::zero(),
+        },
+    }
+}
 
 /// Helper function to check if the given asset infos are valid.
 pub(crate) fn check_asset_infos(
@@ -289,6 +312,7 @@ pub fn accumulate_prices(
     storage: &dyn Storage,
     env: &Env,
     config: &mut Config,
+    rates: &Rates,
     pools: &[DecimalAsset],
 ) -> Result<bool, ContractError> {
     let block_time = env.block.time.seconds();
@@ -303,7 +327,7 @@ pub fn accumulate_prices(
         for (from, to, value) in config.cumulative_prices.iter_mut() {
             let offer_asset = DecimalAsset {
                 info: from.clone(),
-                amount: Decimal256::one(),
+                amount: rates.of(from),
             };
 
             let (offer_pool, ask_pool) = select_pools(Some(from), Some(to), pools)?;
@@ -316,6 +340,7 @@ pub fn accumulate_prices(
                 &ask_pool,
                 pools,
             )?;
+            let return_amount = rates.unscale(to, return_amount)?;
 
             *value = value.wrapping_add(time_elapsed.checked_mul(adjust_precision(
                 return_amount,
@@ -427,6 +452,7 @@ pub(crate) fn calculate_shares(
     deps: Deps,
     env: &Env,
     config: &Config,
+    rates: &Rates,
     total_share: Uint128,
     assets_collection: Vec<(Asset, Uint128)>,
 ) -> Result<Uint128, ContractError> {
@@ -438,8 +464,8 @@ pub(crate) fn calculate_shares(
         .map(|(asset, pool)| {
             let coin_precision = get_precision(deps.storage, &asset.info)?;
             Ok((
-                asset.to_decimal_asset(coin_precision)?,
-                pool.to_decimal256(coin_precision)?,
+                rates.scale(&asset.to_decimal_asset(coin_precision)?)?,
+                rates.scale_amount(&asset.info, pool.to_decimal256(coin_precision)?)?,
             ))
         })
         .collect::<StdResult<Vec<(DecimalAsset, Decimal256)>>>()?;

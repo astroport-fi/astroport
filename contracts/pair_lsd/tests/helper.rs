@@ -8,7 +8,11 @@ use anyhow::Result as AnyResult;
 use astroport_test::coins::TestCoin;
 use astroport_test::cw_multi_test::{AppBuilder, AppResponse, Contract, ContractWrapper, Executor};
 use astroport_test::modules::stargate::{MockStargate, StargateApp as TestApp};
-use cosmwasm_std::{coin, to_json_binary, Addr, Coin, Decimal, Empty, StdResult, Uint128};
+use cosmwasm_schema::cw_serde;
+use cosmwasm_std::{
+    coin, to_json_binary, Addr, Binary, Coin, Decimal, Deps, DepsMut, Empty, Env, MessageInfo,
+    Response, StdResult, Uint128,
+};
 use cw20::{BalanceResponse, Cw20Coin, Cw20ExecuteMsg, Cw20QueryMsg};
 use derivative::Derivative;
 use itertools::Itertools;
@@ -17,13 +21,69 @@ use astroport::asset::{native_asset_info, token_asset_info, Asset, AssetInfo, Pa
 use astroport::factory::{PairConfig, PairType};
 use astroport::observation::OracleObservation;
 use astroport::pair::{
-    CumulativePricesResponse, Cw20HookMsg, ExecuteMsg, QueryMsg, ReverseSimulationResponse,
-    SimulationResponse, StablePoolParams,
+    ConfigResponse, CumulativePricesResponse, Cw20HookMsg, ExecuteMsg, InstantiateMsg, QueryMsg,
+    ReverseSimulationResponse, SimulationResponse,
 };
-pub const NATIVE_TOKEN_PRECISION: u8 = 6;
-use astroport_pair_stable::contract::{execute, instantiate, query, reply};
+use astroport_pair_lsd::contract::{execute, instantiate, query, reply};
+use astroport_pair_lsd::msg::{
+    LsdPoolConfig, LsdPoolParams, LsdPoolUpdateParams, RateProviderParams,
+};
 
-const INIT_BALANCE: u128 = 1_000_000_000000;
+pub const NATIVE_TOKEN_PRECISION: u8 = 6;
+const INIT_BALANCE: u128 = 1_000_000_000_000;
+
+pub const ERIS_HUB: &str = r#"{"total_ustake":"15106068476517","total_uluna":"37964472138516","exchange_rate":"RATE","unlocked_coins":[{"denom":"uluna","amount":"2028140551"}],"unbonding":"2678706468625","available":"64170153428","tvl_uluna":"40707348760569"}"#;
+pub const ERIS_ARB_VAULT: &str = r#"{"exchange_rate":"RATE","total_lp_supply":"1375891318014","balances":{"tvl_utoken":"4408310430093","vault_total":"4392419673704","vault_available":"1100706416720","vault_takeable":"1084815660331","locked_user_withdrawls":"15890756389","lsd_unbonding":"2459325797580","lsd_withdrawable":"0","lsd_xvalue":"848278215793","details":null},"details":null}"#;
+pub const STADER: &str = r#"{"state":{"total_staked":"343421056489","exchange_rate":"RATE","last_reconciled_batch_id":227,"current_undelegation_batch_id":229,"last_undelegation_time":"1795771118905349411","last_reinvest_time":"1795771118905349411","validators":["terravaloper1lelhxdzwn9ddecv6sv0kcxj5tguurxnzcfs5wf","terravaloper188e99yz54744uhr8xjfxmmplhnuw75xea55zfp"],"reconciled_funds_to_withdraw":"0"}}"#;
+pub const PRISM_HUB: &str = r#"{"exchange_rate":"RATE","total_bond_amount":"65105321520","last_index_modification":1796853799,"principle_balance_before_exchange_update":"2361460342","prev_hub_balance":"13810008405","actual_unbonded_amount":"0","last_unbonded_time":1795606240,"last_processed_batch":107}"#;
+pub const STEAK_HUB: &str = r#"{"total_usteak":"1226303390341","total_native":"2170377325109","exchange_rate":"RATE","unlocked_coins":[]}"#;
+
+pub fn rate_response(template: &str, rate: &str) -> String {
+    template.replace("RATE", rate)
+}
+
+pub struct RateSource {
+    pub coin: TestCoin,
+    pub template: &'static str,
+    pub rate: &'static str,
+    pub max_daily_increase: Decimal,
+    pub max_daily_decrease: Decimal,
+}
+
+impl RateSource {
+    pub fn new(coin: &TestCoin, template: &'static str, rate: &'static str) -> Self {
+        Self {
+            coin: coin.clone(),
+            template,
+            rate,
+            max_daily_increase: Decimal::permille(5),
+            max_daily_decrease: Decimal::permille(5),
+        }
+    }
+}
+
+#[cw_serde]
+pub struct SetResponse {
+    pub response: String,
+}
+
+#[cw_serde]
+pub enum HubQuery {
+    State {},
+}
+
+fn hub_set(deps: DepsMut, _: Env, _: MessageInfo, msg: SetResponse) -> StdResult<Response> {
+    deps.storage.set(b"response", msg.response.as_bytes());
+    Ok(Response::new())
+}
+
+fn hub_query(deps: Deps, _: Env, _: HubQuery) -> StdResult<Binary> {
+    Ok(Binary::from(deps.storage.get(b"response").unwrap()))
+}
+
+fn hub_contract() -> Box<dyn Contract<Empty>> {
+    Box::new(ContractWrapper::new_with_empty(hub_set, hub_set, hub_query))
+}
 
 pub fn init_native_coins(test_coins: &[TestCoin]) -> Vec<Coin> {
     test_coins
@@ -69,26 +129,43 @@ fn store_coin_registry_code() -> Box<dyn Contract<Empty>> {
     ))
 }
 
+pub fn lsd_pair_type() -> PairType {
+    PairType::Custom("lsd".to_string())
+}
+
 #[derive(Derivative)]
 #[derivative(Debug)]
 pub struct Helper {
     #[derivative(Debug = "ignore")]
     pub app: TestApp,
     pub owner: Addr,
+    pub maker: Addr,
     pub assets: HashMap<TestCoin, AssetInfo>,
+    pub hubs: HashMap<TestCoin, Addr>,
     pub factory: Addr,
     pub pair_addr: Addr,
     pub lp_token: String,
+}
+
+pub struct Setup {
+    pub test_coins: Vec<TestCoin>,
     pub amp: u64,
+    pub fee_bps: u16,
+    pub rates: Vec<RateSource>,
+    pub registered: bool,
 }
 
 impl Helper {
-    pub fn new(
-        owner: &Addr,
-        test_coins: Vec<TestCoin>,
-        amp: u64,
-        swap_fee: Option<u16>,
-    ) -> AnyResult<Self> {
+    pub fn new(owner: &Addr, setup: Setup) -> AnyResult<Self> {
+        let Setup {
+            test_coins,
+            amp,
+            fee_bps,
+            rates,
+            registered,
+        } = setup;
+        let maker = Addr::unchecked("maker");
+
         let mut app = AppBuilder::new_custom()
             .with_stargate(MockStargate::default())
             .build(|router, _, storage| {
@@ -108,16 +185,17 @@ impl Helper {
 
         test_coins.clone().into_iter().for_each(|coin| {
             if let Some((name, decimals)) = coin.cw20_init_data() {
-                let token_addr = Self::init_token(&mut app, token_code_id, name, decimals, &owner);
+                let token_addr = Self::init_token(&mut app, token_code_id, name, decimals, owner);
                 asset_infos_vec.push((coin, token_asset_info(token_addr)))
             }
         });
+        let assets: HashMap<_, _> = asset_infos_vec.clone().into_iter().collect();
 
         let coin_registry_id = app.store_code(store_coin_registry_code());
         let coin_registry_address = app
             .instantiate_contract(
                 coin_registry_id,
-                Addr::unchecked(owner.to_string()),
+                owner.clone(),
                 &astroport::native_coin_registry::InstantiateMsg {
                     owner: owner.to_string(),
                 },
@@ -128,32 +206,55 @@ impl Helper {
             .unwrap();
 
         app.execute_contract(
-            Addr::unchecked(owner.to_string()),
+            owner.clone(),
             coin_registry_address.clone(),
             &astroport::native_coin_registry::ExecuteMsg::Add {
-                native_coins: vec![
-                    ("one".to_string(), 6),
-                    ("three".to_string(), 6),
-                    ("five".to_string(), 6),
-                    ("uusd".to_string(), 6),
-                    ("ibc/usd".to_string(), 6),
-                    ("uluna".to_string(), 6),
-                ],
+                native_coins: vec![("uluna".to_string(), 6), ("stluna".to_string(), 6)],
             },
             &[],
         )
         .unwrap();
 
+        let hub_code_id = app.store_code(hub_contract());
+        let mut hubs = HashMap::new();
+        let mut rate_providers = vec![];
+        for source in rates {
+            let hub = app
+                .instantiate_contract(
+                    hub_code_id,
+                    owner.clone(),
+                    &SetResponse {
+                        response: rate_response(source.template, source.rate),
+                    },
+                    &[],
+                    "hub",
+                    None,
+                )
+                .unwrap();
+            rate_providers.push(RateProviderParams {
+                asset_info: assets[&source.coin].clone(),
+                contract: hub.to_string(),
+                query: to_json_binary(&HubQuery::State {}).unwrap(),
+                max_daily_increase: source.max_daily_increase,
+                max_daily_decrease: source.max_daily_decrease,
+            });
+            hubs.insert(source.coin, hub);
+        }
+
         let pair_code_id = app.store_code(pair_contract());
         let factory_code_id = app.store_code(factory_contract());
 
         let init_msg = astroport::factory::InstantiateMsg {
-            fee_address: None,
+            fee_address: Some(maker.to_string()),
             pair_configs: vec![PairConfig {
                 code_id: pair_code_id,
                 maker_fee_bps: 5000,
-                total_fee_bps: swap_fee.unwrap_or(5u16),
-                pair_type: PairType::Stable {},
+                total_fee_bps: 0,
+                pair_type: if registered {
+                    lsd_pair_type()
+                } else {
+                    PairType::Stable {}
+                },
                 is_disabled: false,
                 is_generator_disabled: false,
                 permissioned: false,
@@ -177,32 +278,123 @@ impl Helper {
         )?;
 
         let asset_infos = asset_infos_vec
-            .clone()
             .into_iter()
             .map(|(_, asset_info)| asset_info)
             .collect_vec();
-        let init_pair_msg = astroport::factory::ExecuteMsg::CreatePair {
-            pair_type: PairType::Stable {},
-            asset_infos: asset_infos.clone(),
-            init_params: Some(to_json_binary(&StablePoolParams { amp, owner: None }).unwrap()),
+        let init_params = Some(
+            to_json_binary(&LsdPoolParams {
+                amp,
+                owner: None,
+                fee_bps,
+                rate_providers,
+            })
+            .unwrap(),
+        );
+
+        let pair_info: PairInfo = if registered {
+            app.execute_contract(
+                owner.clone(),
+                factory.clone(),
+                &astroport::factory::ExecuteMsg::CreatePair {
+                    pair_type: lsd_pair_type(),
+                    asset_infos: asset_infos.clone(),
+                    init_params,
+                },
+                &[],
+            )?;
+            app.wrap().query_wasm_smart(
+                &factory,
+                &astroport::factory::QueryMsg::Pair { asset_infos },
+            )?
+        } else {
+            let pair_addr = app.instantiate_contract(
+                pair_code_id,
+                owner.clone(),
+                &InstantiateMsg {
+                    pair_type: lsd_pair_type(),
+                    asset_infos,
+                    token_code_id,
+                    factory_addr: factory.to_string(),
+                    init_params,
+                },
+                &[],
+                "LSD pair",
+                None,
+            )?;
+            app.wrap()
+                .query_wasm_smart(&pair_addr, &QueryMsg::Pair {})?
         };
-
-        app.execute_contract(owner.clone(), factory.clone(), &init_pair_msg, &[])?;
-
-        let resp: PairInfo = app.wrap().query_wasm_smart(
-            &factory,
-            &astroport::factory::QueryMsg::Pair { asset_infos },
-        )?;
 
         Ok(Self {
             app,
             owner: owner.clone(),
-            assets: asset_infos_vec.into_iter().collect(),
+            maker,
+            assets,
+            hubs,
             factory,
-            pair_addr: resp.contract_addr,
-            lp_token: resp.liquidity_token,
-            amp,
+            pair_addr: pair_info.contract_addr,
+            lp_token: pair_info.liquidity_token,
         })
+    }
+
+    pub fn asset(&self, coin: &TestCoin, amount: u128) -> Asset {
+        Asset {
+            info: self.assets[coin].clone(),
+            amount: amount.into(),
+        }
+    }
+
+    pub fn set_rate(&mut self, coin: &TestCoin, template: &str, rate: &str) {
+        self.app
+            .execute_contract(
+                self.owner.clone(),
+                self.hubs[coin].clone(),
+                &SetResponse {
+                    response: rate_response(template, rate),
+                },
+                &[],
+            )
+            .unwrap();
+    }
+
+    pub fn update_config(
+        &mut self,
+        sender: &Addr,
+        params: &LsdPoolUpdateParams,
+    ) -> AnyResult<AppResponse> {
+        self.app.execute_contract(
+            sender.clone(),
+            self.pair_addr.clone(),
+            &ExecuteMsg::UpdateConfig {
+                params: to_json_binary(params).unwrap(),
+            },
+            &[],
+        )
+    }
+
+    pub fn query_config(&self) -> LsdPoolConfig {
+        let resp: ConfigResponse = self
+            .app
+            .wrap()
+            .query_wasm_smart(&self.pair_addr, &QueryMsg::Config {})
+            .unwrap();
+        cosmwasm_std::from_json(resp.params.unwrap()).unwrap()
+    }
+
+    pub fn query_d(&self) -> StdResult<Uint128> {
+        self.app
+            .wrap()
+            .query_wasm_smart(&self.pair_addr, &QueryMsg::QueryComputeD {})
+    }
+
+    pub fn simulate_provide(&self, assets: &[Asset]) -> StdResult<Uint128> {
+        self.app.wrap().query_wasm_smart(
+            &self.pair_addr,
+            &QueryMsg::SimulateProvide {
+                assets: assets.to_vec(),
+                slippage_tolerance: None,
+            },
+        )
     }
 
     pub fn provide_liquidity(

@@ -22,15 +22,13 @@ use astroport::common::{claim_ownership, drop_ownership_proposal, propose_new_ow
 use astroport::cosmwasm_ext::{DecimalToInteger, IntegerToDecimal};
 use astroport::observation::{query_observation, PrecommitObservation, OBSERVATIONS_SIZE};
 use astroport::pair::{
-    ConfigResponse, CumulativePricesResponse, FeeShareConfig, InstantiateMsg, StablePoolParams,
-    StablePoolUpdateParams, DEFAULT_SLIPPAGE, MAX_ALLOWED_SLIPPAGE, MAX_FEE_SHARE_BPS,
-    MIN_TRADE_SIZE,
+    ConfigResponse, CumulativePricesResponse, FeeShareConfig, InstantiateMsg, DEFAULT_SLIPPAGE,
+    MAX_ALLOWED_SLIPPAGE, MAX_FEE_SHARE_BPS, MIN_TRADE_SIZE,
 };
 use astroport::pair::{
     Cw20HookMsg, ExecuteMsg, PoolResponse, QueryMsg, ReverseSimulationResponse, SimulationResponse,
-    StablePoolConfig,
 };
-use astroport::querier::{query_factory_config, query_fee_info, query_native_supply};
+use astroport::querier::{query_factory_config, query_native_supply};
 use astroport::token_factory::{tf_burn_msg, tf_create_denom_msg, MsgCreateDenomResponse};
 use astroport_circular_buffer::BufferManager;
 
@@ -38,18 +36,23 @@ use crate::error::ContractError;
 use crate::math::{
     calc_y, compute_d, AMP_PRECISION, MAX_AMP, MAX_AMP_CHANGE, MIN_AMP_CHANGING_TIME,
 };
+use crate::msg::{LsdPoolConfig, LsdPoolParams, LsdPoolUpdateParams, RateProviderInfo};
+use crate::rates::{
+    check_rate_providers, load_rates, query_rate, set_rate_provider, update_rates, Rates,
+};
 use crate::state::{
     get_precision, store_precisions, Config, CONFIG, OBSERVATIONS, OWNERSHIP_PROPOSAL,
+    RATE_PROVIDERS,
 };
 use crate::utils::{
     accumulate_prices, accumulate_swap_sizes, adjust_precision, calculate_shares,
     check_asset_infos, check_cw20_in_pool, compute_current_amp, compute_swap,
-    determine_base_quote_amount, get_assets_collection, get_share_in_assets,
-    mint_liquidity_token_message, select_pools, SwapResult,
+    determine_base_quote_amount, fee_info, get_assets_collection, get_share_in_assets,
+    mint_liquidity_token_message, select_pools, SwapResult, MAX_FEE_BPS,
 };
 
 /// Contract name that is used for migration.
-const CONTRACT_NAME: &str = "astroport-pair-stable";
+const CONTRACT_NAME: &str = "astroport-pair-lsd";
 /// Contract version that is used for migration.
 const CONTRACT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Reply ID for create denom reply
@@ -75,11 +78,15 @@ pub fn instantiate(
         return Err(ContractError::InitParamsNotFound {});
     }
 
-    let params: StablePoolParams = from_json(msg.init_params.unwrap())?;
+    let params: LsdPoolParams = from_json(msg.init_params.unwrap())?;
 
     if params.amp == 0 || params.amp > MAX_AMP {
         return Err(ContractError::IncorrectAmp {});
     }
+    if params.fee_bps > MAX_FEE_BPS {
+        return Err(ContractError::FeeOutOfBounds {});
+    }
+    check_rate_providers(&params.rate_providers)?;
 
     set_contract_version(deps.storage, CONTRACT_NAME, CONTRACT_VERSION)?;
 
@@ -114,9 +121,13 @@ pub fn instantiate(
         cumulative_prices,
         fee_share: None,
         tracker_addr: None,
+        fee_bps: params.fee_bps,
     };
 
     CONFIG.save(deps.storage, &config)?;
+    for provider in params.rate_providers {
+        set_rate_provider(deps.branch(), &env, &msg.asset_infos, provider)?;
+    }
     BufferManager::init(deps.storage, OBSERVATIONS, OBSERVATIONS_SIZE)?;
 
     // Create LP token
@@ -335,7 +346,7 @@ pub fn receive_cw20(
 /// * **min_lp_to_receive** is an optional parameter which specifies the minimum amount of LP tokens to receive.
 ///   NOTE - the address that wants to provide liquidity should approve the pair contract to pull its relevant tokens.
 pub fn provide_liquidity(
-    deps: DepsMut,
+    mut deps: DepsMut,
     env: Env,
     info: MessageInfo,
     assets: Vec<Asset>,
@@ -344,6 +355,7 @@ pub fn provide_liquidity(
     min_lp_to_receive: Option<Uint128>,
 ) -> Result<Response, ContractError> {
     let mut config = CONFIG.load(deps.storage)?;
+    let rates = update_rates(deps.branch(), &env, &config)?;
 
     let pools = config
         .pair_info
@@ -391,7 +403,14 @@ pub fn provide_liquidity(
 
     let auto_stake = auto_stake.unwrap_or(false);
 
-    let share = calculate_shares(deps.as_ref(), &env, &config, total_share, assets_collection)?;
+    let share = calculate_shares(
+        deps.as_ref(),
+        &env,
+        &config,
+        &rates,
+        total_share,
+        assets_collection,
+    )?;
 
     if total_share.is_zero() {
         messages.extend(mint_liquidity_token_message(
@@ -428,11 +447,11 @@ pub fn provide_liquidity(
         .into_iter()
         .map(|(info, amount)| {
             let precision = get_precision(deps.storage, &info)?;
-            Ok(info.with_dec_balance(amount.to_decimal256(precision)?))
+            rates.scale(&info.with_dec_balance(amount.to_decimal256(precision)?))
         })
         .collect::<StdResult<Vec<_>>>()?;
 
-    if accumulate_prices(deps.storage, &env, &mut config, &pools)? {
+    if accumulate_prices(deps.storage, &env, &mut config, &rates, &pools)? {
         CONFIG.save(deps.storage, &config)?;
     }
 
@@ -484,16 +503,12 @@ pub fn withdraw_liquidity(
         coin(amount.u128(), config.pair_info.liquidity_token.to_string()),
     ));
 
-    let pools = pools
-        .iter()
-        .map(|pool| {
-            let precision = get_precision(deps.storage, &pool.info)?;
-            pool.to_decimal_asset(precision)
-        })
-        .collect::<StdResult<Vec<DecimalAsset>>>()?;
+    if let Ok(rates) = load_rates(deps.as_ref(), &env, &config) {
+        let pools = scaled_pools(deps.as_ref(), &rates, &pools)?;
 
-    if accumulate_prices(deps.storage, &env, &mut config, &pools)? {
-        CONFIG.save(deps.storage, &config)?;
+        if accumulate_prices(deps.storage, &env, &mut config, &rates, &pools)? {
+            CONFIG.save(deps.storage, &config)?;
+        }
     }
 
     Ok(Response::new().add_messages(messages).add_attributes(vec![
@@ -519,7 +534,7 @@ pub fn withdraw_liquidity(
 /// NOTE - the address that wants to swap should approve the pair contract to pull the offer token.
 #[allow(clippy::too_many_arguments)]
 pub fn swap(
-    deps: DepsMut,
+    mut deps: DepsMut,
     env: Env,
     sender: Addr,
     offer_asset: Asset,
@@ -529,6 +544,7 @@ pub fn swap(
     to: Option<Addr>,
 ) -> Result<Response, ContractError> {
     let mut config = CONFIG.load(deps.storage)?;
+    let rates = update_rates(deps.branch(), &env, &config)?;
 
     // If the asset balance already increased
     // We should subtract the user deposit from the pool offer asset amount
@@ -541,9 +557,11 @@ pub fn swap(
                 pool.amount = pool.amount.checked_sub(offer_asset.amount)?;
             }
             let token_precision = get_precision(deps.storage, &pool.info)?;
-            Ok(pool
-                .info
-                .with_dec_balance(pool.amount.to_decimal256(token_precision)?))
+            rates.scale(
+                &pool
+                    .info
+                    .with_dec_balance(pool.amount.to_decimal256(token_precision)?),
+            )
         })
         .collect::<StdResult<Vec<_>>>()?;
 
@@ -564,7 +582,7 @@ pub fn swap(
         offer_asset.amount,
     )?;
 
-    let offer_asset_dec = offer_asset.to_decimal_asset(offer_precision)?;
+    let offer_asset_dec = rates.scale(&offer_asset.to_decimal_asset(offer_precision)?)?;
 
     let SwapResult {
         return_amount,
@@ -578,13 +596,10 @@ pub fn swap(
         &ask_pool,
         &pools,
     )?;
+    let return_amount = rates.unscale(&ask_pool.info, return_amount)?;
+    let spread_amount = rates.unscale(&ask_pool.info, spread_amount)?;
 
-    // Get fee info from the factory
-    let fee_info = query_fee_info(
-        &deps.querier,
-        &config.factory_addr,
-        config.pair_info.pair_type.clone(),
-    )?;
+    let fee_info = fee_info(&deps.querier, &config);
     let commission_amount = return_amount * fee_info.total_fee_rate;
     let return_amount = return_amount.saturating_sub(commission_amount);
 
@@ -647,7 +662,7 @@ pub fn swap(
         }
     }
 
-    if accumulate_prices(deps.storage, &env, &mut config, &pools)? {
+    if accumulate_prices(deps.storage, &env, &mut config, &rates, &pools)? {
         CONFIG.save(deps.storage, &config)?;
     }
 
@@ -804,10 +819,14 @@ pub fn query_simulation(
     ask_asset_info: Option<AssetInfo>,
 ) -> StdResult<SimulationResponse> {
     let config = CONFIG.load(deps.storage)?;
-    let pools = config.pair_info.query_pools_decimal(
-        &deps.querier,
-        &config.pair_info.contract_addr,
-        &config.factory_addr,
+    let rates =
+        load_rates(deps, &env, &config).map_err(|err| StdError::generic_err(err.to_string()))?;
+    let pools = scaled_pools(
+        deps,
+        &rates,
+        &config
+            .pair_info
+            .query_pools(&deps.querier, &config.pair_info.contract_addr)?,
     )?;
 
     let (offer_pool, ask_pool) =
@@ -842,19 +861,16 @@ pub fn query_simulation(
         deps.storage,
         &env,
         &config,
-        &offer_asset.to_decimal_asset(offer_precision)?,
+        &rates.scale(&offer_asset.to_decimal_asset(offer_precision)?)?,
         &offer_pool,
         &ask_pool,
         &pools,
     )
     .map_err(|err| StdError::generic_err(format!("{err}")))?;
+    let return_amount = rates.unscale(&ask_pool.info, return_amount)?;
+    let spread_amount = rates.unscale(&ask_pool.info, spread_amount)?;
 
-    // Get fee info from factory
-    let fee_info = query_fee_info(
-        &deps.querier,
-        &config.factory_addr,
-        config.pair_info.pair_type.clone(),
-    )?;
+    let fee_info = fee_info(&deps.querier, &config);
 
     let commission_amount = return_amount * fee_info.total_fee_rate;
     let return_amount = return_amount.saturating_sub(commission_amount);
@@ -880,10 +896,14 @@ pub fn query_reverse_simulation(
     offer_asset_info: Option<AssetInfo>,
 ) -> StdResult<ReverseSimulationResponse> {
     let config = CONFIG.load(deps.storage)?;
-    let pools = config.pair_info.query_pools_decimal(
-        &deps.querier,
-        &config.pair_info.contract_addr,
-        &config.factory_addr,
+    let rates =
+        load_rates(deps, &env, &config).map_err(|err| StdError::generic_err(err.to_string()))?;
+    let pools = scaled_pools(
+        deps,
+        &rates,
+        &config
+            .pair_info
+            .query_pools(&deps.querier, &config.pair_info.contract_addr)?,
     )?;
     let (offer_pool, ask_pool) =
         select_pools(offer_asset_info.as_ref(), Some(&ask_asset.info), &pools)
@@ -912,33 +932,39 @@ pub fn query_reverse_simulation(
         });
     }
 
-    // Get fee info from the factory
-    let fee_info = query_fee_info(
-        &deps.querier,
-        &config.factory_addr,
-        config.pair_info.pair_type.clone(),
-    )?;
+    let fee_info = fee_info(&deps.querier, &config);
     let before_commission = (Decimal256::one()
         - Decimal256::new(fee_info.total_fee_rate.atomics().into()))
     .inv()
     .ok_or_else(|| StdError::generic_err("The pool must have less than 100% fee!"))?
     .checked_mul(ask_asset.amount.to_decimal256(ask_precision)?)?;
 
+    let scaled_before_commission = rates.scale_amount(&ask_asset.info, before_commission)?;
+
     let xp = pools.into_iter().map(|pool| pool.amount).collect_vec();
     let new_offer_pool_amount = calc_y(
         compute_current_amp(&config, &env)?,
-        ask_pool.amount - before_commission,
+        ask_pool.amount.checked_sub(scaled_before_commission)?,
         &xp,
         config.greatest_precision,
     )?;
 
-    let offer_amount =
+    let scaled_offer_amount =
         new_offer_pool_amount.checked_sub(offer_pool.amount.to_uint(config.greatest_precision)?)?;
-    let offer_amount = adjust_precision(offer_amount, config.greatest_precision, offer_precision)?;
+    let scaled_offer_amount = adjust_precision(
+        scaled_offer_amount,
+        config.greatest_precision,
+        offer_precision,
+    )?;
+    let offer_amount = rates.unscale(&offer_pool.info, scaled_offer_amount)?;
+    let spread_amount = rates.unscale(
+        &offer_pool.info,
+        scaled_offer_amount.saturating_sub(scaled_before_commission.to_uint(offer_precision)?),
+    )?;
 
     Ok(ReverseSimulationResponse {
         offer_amount,
-        spread_amount: offer_amount.saturating_sub(before_commission.to_uint(offer_precision)?),
+        spread_amount,
         commission_amount: before_commission.to_uint(ask_precision)? * fee_info.total_fee_rate,
     })
 }
@@ -947,16 +973,11 @@ pub fn query_reverse_simulation(
 pub fn query_cumulative_prices(deps: Deps, env: Env) -> StdResult<CumulativePricesResponse> {
     let mut config = CONFIG.load(deps.storage)?;
     let (assets, total_share) = pool_info(deps.querier, &config)?;
-    let decimal_assets = assets
-        .iter()
-        .cloned()
-        .map(|asset| {
-            let precision = get_precision(deps.storage, &asset.info)?;
-            asset.to_decimal_asset(precision)
-        })
-        .collect::<StdResult<Vec<DecimalAsset>>>()?;
+    let rates =
+        load_rates(deps, &env, &config).map_err(|err| StdError::generic_err(err.to_string()))?;
+    let decimal_assets = scaled_pools(deps, &rates, &assets)?;
 
-    accumulate_prices(deps.storage, &env, &mut config, &decimal_assets)
+    accumulate_prices(deps.storage, &env, &mut config, &rates, &decimal_assets)
         .map_err(|err| StdError::generic_err(format!("{err}")))?;
 
     Ok(CumulativePricesResponse {
@@ -970,11 +991,33 @@ pub fn query_cumulative_prices(deps: Deps, env: Env) -> StdResult<CumulativePric
 pub fn query_config(deps: Deps, env: Env) -> StdResult<ConfigResponse> {
     let config = CONFIG.load(deps.storage)?;
     let factory_config = query_factory_config(&deps.querier, &config.factory_addr)?;
+    let rate_providers = config
+        .pair_info
+        .asset_infos
+        .iter()
+        .filter_map(|info| {
+            let provider = RATE_PROVIDERS
+                .may_load(deps.storage, info.to_string())
+                .transpose()?;
+            Some(provider.map(|provider| RateProviderInfo {
+                asset_info: info.clone(),
+                rate: query_rate(&deps.querier, &provider).ok(),
+                contract: provider.contract,
+                query: provider.query,
+                max_daily_increase: provider.max_daily_increase,
+                max_daily_decrease: provider.max_daily_decrease,
+                checkpoint_rate: provider.checkpoint_rate,
+                checkpoint_time: provider.checkpoint_time,
+            }))
+        })
+        .collect::<StdResult<Vec<_>>>()?;
     Ok(ConfigResponse {
         block_time_last: config.block_time_last,
-        params: Some(to_json_binary(&StablePoolConfig {
+        params: Some(to_json_binary(&LsdPoolConfig {
             amp: Decimal::from_ratio(compute_current_amp(&config, &env)?, AMP_PRECISION),
+            fee_bps: config.fee_bps,
             fee_share: config.fee_share,
+            rate_providers,
         })?),
         owner: config.owner.unwrap_or(factory_config.owner),
         factory_addr: config.factory_addr,
@@ -1034,7 +1077,17 @@ pub fn assert_max_spread(
 /// Manages the contract migration.
 #[cfg_attr(not(feature = "library"), entry_point)]
 pub fn migrate(_deps: DepsMut, _env: Env, _msg: Empty) -> Result<Response, ContractError> {
-    unimplemented!("No safe path available for migration from cw20 to tokenfactory LP tokens")
+    Err(ContractError::MigrationError {})
+}
+
+fn scaled_pools(deps: Deps, rates: &Rates, pools: &[Asset]) -> StdResult<Vec<DecimalAsset>> {
+    pools
+        .iter()
+        .map(|pool| {
+            let precision = get_precision(deps.storage, &pool.info)?;
+            rates.scale(&pool.to_decimal_asset(precision)?)
+        })
+        .collect()
 }
 
 /// Returns the total amount of assets in the pool as well as the total amount of LP tokens currently minted.
@@ -1051,7 +1104,7 @@ pub fn pool_info(querier: QuerierWrapper, config: &Config) -> StdResult<(Vec<Ass
 ///
 /// * **params** new parameter values.
 pub fn update_config(
-    deps: DepsMut,
+    mut deps: DepsMut,
     env: Env,
     info: MessageInfo,
     params: Binary,
@@ -1071,13 +1124,13 @@ pub fn update_config(
 
     let mut response = Response::default();
 
-    match from_json::<StablePoolUpdateParams>(&params)? {
-        StablePoolUpdateParams::StartChangingAmp {
+    match from_json::<LsdPoolUpdateParams>(&params)? {
+        LsdPoolUpdateParams::StartChangingAmp {
             next_amp,
             next_amp_time,
         } => start_changing_amp(config, deps, env, next_amp, next_amp_time)?,
-        StablePoolUpdateParams::StopChangingAmp {} => stop_changing_amp(config, deps, env)?,
-        StablePoolUpdateParams::EnableFeeShare {
+        LsdPoolUpdateParams::StopChangingAmp {} => stop_changing_amp(config, deps, env)?,
+        LsdPoolUpdateParams::EnableFeeShare {
             fee_share_bps,
             fee_share_address,
         } => {
@@ -1106,7 +1159,7 @@ pub fn update_config(
                 .attributes
                 .push(attr("fee_share_address", fee_share_address));
         }
-        StablePoolUpdateParams::DisableFeeShare => {
+        LsdPoolUpdateParams::DisableFeeShare => {
             // Disable fee sharing for this contract by setting bps and
             // address back to None
             config.fee_share = None;
@@ -1114,6 +1167,29 @@ pub fn update_config(
             response
                 .attributes
                 .push(attr("action", "disable_fee_share"));
+        }
+        LsdPoolUpdateParams::UpdateFee { fee_bps } => {
+            if fee_bps > MAX_FEE_BPS {
+                return Err(ContractError::FeeOutOfBounds {});
+            }
+            config.fee_bps = fee_bps;
+            CONFIG.save(deps.storage, &config)?;
+
+            response.attributes.push(attr("action", "update_fee"));
+            response
+                .attributes
+                .push(attr("fee_bps", fee_bps.to_string()));
+        }
+        LsdPoolUpdateParams::SetRateProvider(provider) => {
+            let asset = provider.asset_info.to_string();
+            let rate =
+                set_rate_provider(deps.branch(), &env, &config.pair_info.asset_infos, provider)?;
+
+            response
+                .attributes
+                .push(attr("action", "set_rate_provider"));
+            response.attributes.push(attr("asset", asset));
+            response.attributes.push(attr("rate", rate.to_string()));
         }
     }
 
@@ -1184,12 +1260,18 @@ fn query_compute_d(deps: Deps, env: Env) -> StdResult<Uint128> {
     let config = CONFIG.load(deps.storage)?;
 
     let amp = compute_current_amp(&config, &env)?;
-    let pools = config
-        .pair_info
-        .query_pools_decimal(&deps.querier, env.contract.address, &config.factory_addr)?
-        .into_iter()
-        .map(|pool| pool.amount)
-        .collect::<Vec<_>>();
+    let rates =
+        load_rates(deps, &env, &config).map_err(|err| StdError::generic_err(err.to_string()))?;
+    let pools = scaled_pools(
+        deps,
+        &rates,
+        &config
+            .pair_info
+            .query_pools(&deps.querier, &config.pair_info.contract_addr)?,
+    )?
+    .into_iter()
+    .map(|pool| pool.amount)
+    .collect::<Vec<_>>();
 
     compute_d(amp, &pools)
         .map_err(|_| StdError::generic_err("Failed to calculate the D"))?
@@ -1256,7 +1338,8 @@ fn query_simulate_provide(
     let assets_collection = get_assets_collection(deps, &config, &pools, assets)?;
 
     let total_share = query_native_supply(&deps.querier, &config.pair_info.liquidity_token)?;
-    let share = calculate_shares(deps, &env, &config, total_share, assets_collection)?;
+    let rates = load_rates(deps, &env, &config)?;
+    let share = calculate_shares(deps, &env, &config, &rates, total_share, assets_collection)?;
 
     Ok(share)
 }

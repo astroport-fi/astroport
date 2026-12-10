@@ -1,5 +1,5 @@
 use cosmwasm_schema::cw_serde;
-use cosmwasm_std::{Addr, DepsMut, StdResult, Storage, Uint128};
+use cosmwasm_std::{Addr, Binary, Decimal, Decimal256, DepsMut, StdResult, Storage, Uint128};
 use cw_storage_plus::{Item, Map};
 
 use astroport::asset::{AssetInfo, PairInfo};
@@ -35,6 +35,17 @@ pub struct Config {
     pub fee_share: Option<FeeShareConfig>,
     /// The tracker contract address
     pub tracker_addr: Option<Addr>,
+    pub fee_bps: u16,
+}
+
+#[cw_serde]
+pub struct RateProvider {
+    pub contract: Addr,
+    pub query: Binary,
+    pub max_daily_increase: Decimal,
+    pub max_daily_decrease: Decimal,
+    pub checkpoint_rate: Decimal256,
+    pub checkpoint_time: u64,
 }
 
 /// Circular buffer to store trade size observations
@@ -42,6 +53,8 @@ pub const OBSERVATIONS: CircularBuffer<Observation> =
     CircularBuffer::new("observations_state", "observations_buffer");
 
 pub const CONFIG: Item<Config> = Item::new("config");
+
+pub const RATE_PROVIDERS: Map<String, RateProvider> = Map::new("rate_providers");
 
 /// Stores map of AssetInfo (as String) -> precision
 pub const PRECISIONS: Map<String, u8> = Map::new("precisions");

@@ -1,5 +1,6 @@
 use cosmwasm_std::{
-    CheckedMultiplyRatioError, ConversionOverflowError, OverflowError, StdError, Uint128,
+    CheckedMultiplyRatioError, ConversionOverflowError, Decimal256, OverflowError, StdError,
+    Uint128,
 };
 use cw_utils::PaymentError;
 use thiserror::Error;
@@ -8,8 +9,10 @@ use astroport::{asset::MINIMUM_LIQUIDITY_AMOUNT, pair::MAX_FEE_SHARE_BPS};
 use astroport_circular_buffer::error::BufferError;
 
 use crate::math::{MAX_AMP, MAX_AMP_CHANGE, MIN_AMP_CHANGING_TIME};
+use crate::rates::MAX_DAILY_RATE_CHANGE;
+use crate::utils::MAX_FEE_BPS;
 
-/// This enum describes stableswap pair contract errors
+/// This enum describes LSD pair contract errors
 #[derive(Error, Debug, PartialEq)]
 pub enum ContractError {
     #[error("{0}")]
@@ -117,6 +120,23 @@ pub enum ContractError {
 
     #[error("Operation is not supported")]
     NotSupported {},
+
+    #[error("The pool needs a rate provider for at least one asset")]
+    RateProviderMissing {},
+
+    #[error("Daily rate limits must not exceed {}", MAX_DAILY_RATE_CHANGE)]
+    RateLimitOutOfBounds {},
+
+    #[error("Rate {rate} of {asset} is outside the allowed range {lower} - {upper}")]
+    RateOutOfBounds {
+        asset: String,
+        rate: Decimal256,
+        lower: Decimal256,
+        upper: Decimal256,
+    },
+
+    #[error("Fee must not exceed {} bps", MAX_FEE_BPS)]
+    FeeOutOfBounds {},
 }
 
 impl From<OverflowError> for ContractError {
